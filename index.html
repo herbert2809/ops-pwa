@@ -19,14 +19,22 @@
       <p class="subtitle">Mở khóa dữ liệu điều phối bảo mật (AES-256)</p>
 
       <form id="unlock-form" autocomplete="off">
-        <input
-          id="pin-input"
-          type="password"
-          inputmode="numeric"
-          placeholder="Nhập mã PIN mở khóa"
-          class="pin-input"
-          required
-        />
+        <div style="position:relative">
+          <input
+            id="pin-input"
+            type="password"
+            inputmode="text"
+            placeholder="Nhập mã mở khóa"
+            class="pin-input"
+            style="letter-spacing:2px;font-size:17px;padding-right:42px"
+            required
+          />
+          <button type="button" id="btn-toggle-pin" style="position:absolute;right:10px;top:10px;background:none;border:none;color:#94a3b8;font-size:16px;cursor:pointer" title="Hiện/ẩn mã">👁</button>
+        </div>
+        <label style="display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;color:#cbd5e1;margin:2px 0 14px;cursor:pointer">
+          <input type="checkbox" id="remember-device" checked />
+          Ghi nhớ mở khóa trên thiết bị này
+        </label>
         <button type="submit" class="btn btn-primary btn-block">Mở bảng điều khiển</button>
       </form>
       <p id="lock-error" class="error-msg hidden"></p>
