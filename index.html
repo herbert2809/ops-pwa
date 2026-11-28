@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Ops Hub</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- MÀN HÌNH KHÓA MÃ PIN (AES-256-GCM ZERO-KNOWLEDGE) -->
+  <section id="lock-screen" class="lock-screen">
+    <div class="lock-card">
+      <div class="brand-badge">✓</div>
+      <h1>Ops Hub</h1>
+      <p class="subtitle">Mở khóa dữ liệu điều phối bảo mật (AES-256)</p>
+
+      <form id="unlock-form" autocomplete="off">
+        <input
+          id="pin-input"
+          type="password"
+          inputmode="numeric"
+          placeholder="Nhập mã PIN mở khóa"
+          class="pin-input"
+          required
+        />
+        <button type="submit" class="btn btn-primary btn-block">Mở bảng điều khiển</button>
+      </form>
+      <p id="lock-error" class="error-msg hidden"></p>
+      <p class="lock-hint">Dữ liệu được giải mã trực tiếp trên trình duyệt điện thoại của bạn, không lưu bản rõ trên máy chủ công cộng.</p>
+    </div>
+  </section>
+
+  <!-- GIAO DIỆN CHÍNH -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow" id="sync-timestamp">Đang tải dữ liệu...</div>
+        <h2 class="app-title">Bảng điều khiển Hôm nay</h2>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-refresh" class="icon-btn" title="Làm mới dữ liệu">↻</button>
+        <button id="btn-settings" class="icon-btn" title="Kết nối & Bảo mật">⚙</button>
+      </div>
+    </header>
+
+    <!-- THANH CHỐT CHẶN EISENHOWER -->
+    <section class="guardrail-strip">
+      <div class="metric-pill" id="pill-mit">
+        <span class="metric-label">MIT P1 Ngày mai</span>
+        <strong class="metric-val" id="val-mit">0 / 3</strong>
+      </div>
+      <div class="metric-pill" id="pill-pileup">
+        <span class="metric-label">Dồn hạn</span>
+        <strong class="metric-val" id="val-pileup">0</strong>
+      </div>
+      <div class="metric-pill" id="pill-zalo">
+        <span class="metric-label">[?] Zalo</span>
+        <strong class="metric-val" id="val-zalo">0</strong>
+      </div>
+      <div class="metric-pill" id="pill-inbox">
+        <span class="metric-label">Inbox</span>
+        <strong class="metric-val" id="val-inbox">0</strong>
+      </div>
+    </section>
+
+    <!-- ĐIỀU HƯỚNG TAB CHẠM NGÓN CÁI -->
+    <nav class="tabs-bar">
+      <button class="tab-btn active" data-tab="tab-mit">🎯 3 MIT & Dồn cục</button>
+      <button class="tab-btn" data-tab="tab-zalo">💬 [?] Zalo <span id="badge-zalo" class="tab-badge">0</span></button>
+      <button class="tab-btn" data-tab="tab-web">🏫 Sổ Web AVS <span id="badge-web" class="tab-badge">0</span></button>
+    </nav>
+
+    <!-- TAB 1: CHỐT 3 MIT & DỌN VIỆC DỒN CỤC -->
+    <main id="tab-mit" class="tab-panel active">
+      <div class="smart-banner" id="pileup-banner">
+        <div class="smart-banner-text">
+          <strong>Chốt chặn quá tải đầu tuần</strong>
+          <p>Chạm chọn tối đa <strong>3 việc quan trọng nhất (★ MIT P1)</strong>, sau đó bấm nút dưới để rải gọn phần còn lại sang T3–T5 (hạ xuống P2).</p>
+        </div>
+        <button id="btn-auto-spread" class="btn btn-accent btn-sm">⚡ Rải gọn việc chưa chọn MIT sang T3–T5</button>
+      </div>
+
+      <div class="section-header">
+        <h3>Danh sách dồn hạn Hôm nay / Ngày mai</h3>
+        <span id="count-candidates" class="count-tag">0 việc</span>
+      </div>
+      <div id="mit-list" class="card-list"></div>
+
+      <div id="inbox-section" class="sub-block hidden">
+        <div class="section-header">
+          <h3>📥 Dọn Inbox về 0 (&gt;24h)</h3>
+        </div>
+        <div id="inbox-list" class="card-list"></div>
+      </div>
+
+      <div id="stale-section" class="sub-block hidden">
+        <div class="section-header">
+          <h3>⚠️ Việc ngâm lâu (&ge;14 ngày / dời nhiều lần)</h3>
+        </div>
+        <div id="stale-list" class="card-list"></div>
+      </div>
+    </main>
+
+    <!-- TAB 2: DUYỆT NHANH [?] ZALO & ĐỀ XUẤT SHEET -->
+    <main id="tab-zalo" class="tab-panel hidden">
+      <div class="section-header">
+        <h3>Mục [?] Cần xác nhận</h3>
+      </div>
+      <div id="zalo-confirm-list" class="card-list"></div>
+
+      <div class="section-header mt-lg">
+        <h3>Thêm nhanh việc mới vào Todoist</h3>
+      </div>
+      <form id="quick-add-form" class="quick-add-box">
+        <input id="quick-task-title" type="text" placeholder="Gõ hoặc bấm mic đọc việc phát sinh..." required />
+        <div class="quick-add-row">
+          <select id="quick-task-pri">
+            <option value="p2">P2 · Quan trọng</option>
+            <option value="p1">P1 · Gấp hôm nay</option>
+            <option value="p3">P3 · Nên làm</option>
+          </select>
+          <input id="quick-task-due" type="date" />
+          <button type="submit" class="btn btn-primary btn-sm">+ Thêm</button>
+        </div>
+      </form>
+    </main>
+
+    <!-- TAB 3: SỔ ĐỐI SOÁT BONUS / TKB LÊN WEB AVS -->
+    <main id="tab-web" class="tab-panel hidden">
+      <div class="section-header">
+        <h3>Chờ xác nhận đã cập nhật lên Web AVS</h3>
+      </div>
+      <p class="helper-note">Tick xác nhận các tiết Bonus / Cover / TKB mới bạn đã nhập xong trên hệ thống Web AVS để chống sót lương cuối tháng.</p>
+      <div id="web-ledger-list" class="card-list"></div>
+    </main>
+
+    <!-- THANH NỔI ĐỒNG BỘ QUYẾT ĐỊNH TỪ ĐIỆN THOẠI -->
+    <footer id="action-bar" class="action-bar hidden">
+      <div class="action-summary">
+        <strong id="pending-count">0</strong> quyết định chờ áp dụng
+      </div>
+      <div class="action-buttons">
+        <button id="btn-reset-actions" class="btn btn-ghost btn-sm">Hoàn tác</button>
+        <button id="btn-push-actions" class="btn btn-primary btn-sm">🚀 Đồng bộ ngay</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- HỘP CÀI ĐẶT KẾT NỐI GITHUB & TODOIST -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Kết nối & Đồng bộ Từ xa</h3>
+        <button id="btn-close-settings" class="icon-btn">✕</button>
+      </div>
+      <p class="helper-note">Các khóa bên dưới được mã hóa bằng chính mã PIN của bạn và chỉ lưu cục bộ trên điện thoại này.</p>
+      <label class="field-label">GitHub Private Repo (`owner/repo`)</label>
+      <input id="cfg-gh-repo" type="text" class="text-input" placeholder="vd: owner/ops-private" />
+
+      <label class="field-label">GitHub Token (Quyền Contents Read/Write trên Private Repo)</label>
+      <input id="cfg-gh-token" type="password" class="text-input" placeholder="ghp_... hoặc github_pat_..." />
+
+      <label class="field-label">Todoist API Token (Tuỳ chọn — để cập nhật Todoist tức thì 0.3s)</label>
+      <input id="cfg-td-token" type="password" class="text-input" placeholder="Nhập nếu muốn gọi thẳng Todoist API" />
+
+      <div class="modal-actions">
+        <button id="btn-lock-now" class="btn btn-ghost">🔒 Khóa màn hình</button>
+        <button id="btn-save-settings" class="btn btn-primary">Lưu cấu hình</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
