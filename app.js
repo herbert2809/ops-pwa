@@ -1,17 +1,17 @@
-/* Herbert Ops Hub — Client-side AES-256-GCM Decryption + Mobile Decision Controller */
+/* Ops Hub — Client-side AES-256-GCM Decryption + Mobile Decision Controller */
 
-const STORAGE_CFG_ENC = "herbert_ops_cfg_v1";
-const SESSION_PIN_KEY = "herbert_ops_session_pin";
+const STORAGE_CFG_ENC = "herbert_ops_cfg_v2";
+const REMEMBER_PIN_KEY = "herbert_ops_remember_pin_v2";
+const SESSION_PIN_KEY = "herbert_ops_session_pin_v2";
 
 let currentPin = "";
 let appState = null;
 let runtimeCfg = { ghRepo: "", ghToken: "", tdToken: "" };
 
-// Pending decisions made on mobile before hitting Sync
 let decisions = {
   mitIds: new Set(),
-  taskMoves: {},       // taskId -> { action: 'move'|'waiting'|'done', date?: 'YYYY-MM-DD', priority?: 'p1'|'p2' }
-  zaloResolved: {},    // triageId -> { action: 'create_task'|'done'|'skip', title?: string }
+  taskMoves: {},
+  zaloResolved: {},
   webSyncedIds: new Set(),
   newTasks: []
 };
@@ -27,7 +27,8 @@ function showToast(msg, isError = false) {
 
 // --- WebCrypto PBKDF2 + AES-256-GCM helpers ---
 function b64ToBytes(b64) {
-  const bin = atob(b64);
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  const bin = atob(clean);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
@@ -39,7 +40,7 @@ function bytesToB64(bytes) {
   return btoa(bin);
 }
 
-async function deriveAesKey(pin, saltBytes, iterations = 200000) {
+async function deriveAesKey(pin, saltBytes, iterations = 600000) {
   const enc = new TextEncoder();
   const baseKey = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
@@ -55,7 +56,7 @@ async function decryptEnvelope(envelope, pin) {
   const salt = b64ToBytes(envelope.salt);
   const nonce = b64ToBytes(envelope.nonce);
   const ct = b64ToBytes(envelope.ciphertext);
-  const key = await deriveAesKey(pin, salt, envelope.iterations || 200000);
+  const key = await deriveAesKey(pin, salt, envelope.iterations || 600000);
   const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, ct);
   return JSON.parse(new TextDecoder().decode(plainBuf));
 }
@@ -63,56 +64,52 @@ async function decryptEnvelope(envelope, pin) {
 async function encryptLocalObject(obj, pin) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(pin, salt, 200000);
+  const iterations = 600000;
+  const key = await deriveAesKey(pin, salt, iterations);
   const plain = new TextEncoder().encode(JSON.stringify(obj));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, plain));
   return {
     v: 1,
-    iterations: 200000,
+    iterations,
     salt: bytesToB64(salt),
     nonce: bytesToB64(nonce),
     ciphertext: bytesToB64(ct)
   };
 }
 
-// --- Check #pair=... hash fragment for 1-tap phone setup ---
-function consumePairingHash() {
+// Read #pair=... WITHOUT wiping hash until unlock succeeds
+function peekPairingHash() {
   if (!location.hash.startsWith("#pair=")) return null;
   try {
     const raw = decodeURIComponent(location.hash.slice(6));
-    const parsed = JSON.parse(atob(raw));
-    history.replaceState(null, "", location.pathname + location.search);
-    return parsed;
+    return JSON.parse(atob(raw));
   } catch (_) {
     return null;
   }
 }
 
-const pendingPair = consumePairingHash();
-
 async function loadStateWithPin(pin) {
-  // Load local encrypted config if present
-  if (pendingPair) {
-    runtimeCfg = {
-      ghRepo: pendingPair.ghRepo || runtimeCfg.ghRepo,
-      ghToken: pendingPair.ghToken || runtimeCfg.ghToken,
-      tdToken: pendingPair.tdToken || runtimeCfg.tdToken
-    };
-    const encCfg = await encryptLocalObject(runtimeCfg, pin);
-    localStorage.setItem(STORAGE_CFG_ENC, JSON.stringify(encCfg));
-  } else {
-    const saved = localStorage.getItem(STORAGE_CFG_ENC);
-    if (saved) {
-      try {
-        runtimeCfg = await decryptEnvelope(JSON.parse(saved), pin);
-      } catch (_) {
-        // Ignore if not matching old cfg
-      }
+  const pairData = peekPairingHash();
+  const saved = localStorage.getItem(STORAGE_CFG_ENC);
+
+  if (saved && !pairData) {
+    try {
+      runtimeCfg = await decryptEnvelope(JSON.parse(saved), pin);
+    } catch (_) {
+      // Continue; static encrypted_state.json will still validate the PIN
     }
+  } else if (pairData) {
+    runtimeCfg = {
+      ghRepo: pairData.ghRepo || runtimeCfg.ghRepo,
+      ghToken: pairData.ghToken || runtimeCfg.ghToken,
+      tdToken: pairData.tdToken || runtimeCfg.tdToken
+    };
   }
 
   let envelope = null;
-  // Prefer freshest encrypted state from GitHub Private Repo if configured, else fallback to bundled ./data/encrypted_state.json
+  let fetchErr = "";
+
+  // 1. Try GitHub Private Repo API first if paired
   if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
     try {
       const apiUrl = `https://api.github.com/repos/${runtimeCfg.ghRepo}/contents/web/data/encrypted_state.json`;
@@ -125,20 +122,40 @@ async function loadStateWithPin(pin) {
       });
       if (res.ok) {
         const meta = await res.json();
-        envelope = JSON.parse(atob(meta.content.replace(/\n/g, "")));
+        envelope = JSON.parse(atob(String(meta.content || "").replace(/\s+/g, "")));
       }
-    } catch (_) {
-      // Fallback to static fetch below
+    } catch (e) {
+      fetchErr = e.message;
     }
   }
 
+  // 2. Always available fallback: ./data/encrypted_state.json (works on every browser & iOS/Android Home Screen PWA!)
   if (!envelope) {
     const res = await fetch(`./data/encrypted_state.json?t=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) throw new Error("Chưa tìm thấy gói dữ liệu encrypted_state.json");
+    if (!res.ok) {
+      const e = new Error(`Gói dữ liệu đang cập nhật trên GitHub Pages (HTTP ${res.status}). Chờ 15 giây rồi bấm lại.`);
+      e.isNetwork = true;
+      throw e;
+    }
     envelope = await res.json();
   }
 
-  const state = await decryptEnvelope(envelope, pin);
+  let state;
+  try {
+    state = await decryptEnvelope(envelope, pin);
+  } catch (_) {
+    const e = new Error("Mã mở khóa không đúng. Bấm biểu tượng 👁 để kiểm tra ký tự vừa nhập.");
+    e.isAuth = true;
+    throw e;
+  }
+
+  // Persist pairing config only AFTER PIN is verified, then clear #pair from URL
+  if (pairData) {
+    const encCfg = await encryptLocalObject(runtimeCfg, pin);
+    localStorage.setItem(STORAGE_CFG_ENC, JSON.stringify(encCfg));
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+
   return state;
 }
 
@@ -155,7 +172,6 @@ function fmtShortDate(iso) {
   return `${Number(parts[2])}/${Number(parts[1])}`;
 }
 
-// --- Count pending mobile actions ---
 function countDecisions() {
   return (
     Object.keys(decisions.taskMoves).length +
@@ -171,26 +187,22 @@ function updateActionBar() {
   document.getElementById("pending-count").textContent = String(total);
   bar.classList.toggle("hidden", total === 0);
 
-  // Update MIT guardrail counter
   const mitCount = decisions.mitIds.size;
   const pillMit = document.getElementById("pill-mit");
   document.getElementById("val-mit").textContent = `${mitCount} / 3`;
   pillMit.className = "metric-pill " + (mitCount >= 1 && mitCount <= 3 ? "ok" : mitCount > 3 ? "danger" : "warn");
 }
 
-// --- Render UI ---
 function renderDashboard() {
   if (!appState) return;
   const eb = appState.evening_brief;
 
   document.getElementById("sync-timestamp").textContent = `Cập nhật: ${appState.generated_at_label || eb.today}`;
 
-  // Pre-seed MIT selections from existing p1 tasks (up to 3) on initial load if empty
   if (decisions.mitIds.size === 0 && Object.keys(decisions.taskMoves).length === 0) {
     (eb.p1_work_tasks || []).slice(0, 3).forEach((t) => decisions.mitIds.add(t.id));
   }
 
-  // Metrics
   const pileCount = eb.guardrail_alerts.due_through_tomorrow_count || 0;
   document.getElementById("val-pileup").textContent = String(pileCount);
   document.getElementById("pill-pileup").className = "metric-pill " + (pileCount > 5 ? "danger" : "ok");
@@ -207,7 +219,6 @@ function renderDashboard() {
   const webCount = (eb.web_sync_pending || []).length;
   document.getElementById("badge-web").textContent = String(webCount);
 
-  // 1. Render MIT & Pileup list
   const candidates = eb.candidates_for_tomorrow_mit || [];
   document.getElementById("count-candidates").textContent = `${candidates.length} việc`;
   const mitContainer = document.getElementById("mit-list");
@@ -317,7 +328,7 @@ function renderDashboard() {
     staleSec.classList.add("hidden");
   }
 
-  // 2. Render Zalo [?] Confirm cards
+  // Zalo [?] Confirm cards
   const zaloList = document.getElementById("zalo-confirm-list");
   zaloList.innerHTML = "";
   if (zaloCount === 0) {
@@ -343,7 +354,7 @@ function renderDashboard() {
     });
   }
 
-  // 3. Render Web AVS Sync Ledger
+  // Web AVS Sync Ledger
   const webList = document.getElementById("web-ledger-list");
   webList.innerHTML = "";
   if (webCount === 0) {
@@ -384,7 +395,11 @@ function escapeAttr(s) {
   return escapeHtml(s).replace(/"/g, "&quot;");
 }
 
-// --- Event Delegation ---
+document.getElementById("btn-toggle-pin").addEventListener("click", () => {
+  const inp = document.getElementById("pin-input");
+  inp.type = inp.type === "password" ? "text" : "password";
+});
+
 document.addEventListener("click", (e) => {
   const tabBtn = e.target.closest(".tab-btn");
   if (tabBtn) {
@@ -431,11 +446,7 @@ document.addEventListener("click", (e) => {
     const zid = Number(chip.dataset.zid);
     const act = chip.dataset.zalo;
     const labels = { create_task: "Tạo Task P2", done: "Đã xử lý", skip: "Bỏ qua" };
-    decisions.zaloResolved[zid] = {
-      action: act,
-      label: labels[act],
-      content: chip.dataset.text || ""
-    };
+    decisions.zaloResolved[zid] = { action: act, label: labels[act], content: chip.dataset.text || "" };
     renderDashboard();
   } else if (chip.dataset.webid) {
     const wid = Number(chip.dataset.webid);
@@ -445,7 +456,6 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Auto-spread all non-MIT pileup tasks across Tue-Thu at p2
 document.getElementById("btn-auto-spread").addEventListener("click", () => {
   if (!appState) return;
   const eb = appState.evening_brief;
@@ -455,7 +465,7 @@ document.getElementById("btn-auto-spread").addEventListener("click", () => {
     if (decisions.mitIds.has(t.id)) {
       decisions.taskMoves[t.id] = { action: "mit", date: eb.tomorrow, priority: "p1" };
     } else {
-      const offset = (idx % 3) + 1; // Spread across +1, +2, +3 days after tomorrow
+      const offset = (idx % 3) + 1;
       const targetDate = addDaysIso(eb.tomorrow, offset);
       decisions.taskMoves[t.id] = { action: "move", date: targetDate, priority: "p2" };
       idx++;
@@ -465,7 +475,6 @@ document.getElementById("btn-auto-spread").addEventListener("click", () => {
   renderDashboard();
 });
 
-// Quick Add task form
 document.getElementById("quick-add-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const titleEl = document.getElementById("quick-task-title");
@@ -488,7 +497,6 @@ document.getElementById("btn-reset-actions").addEventListener("click", () => {
   renderDashboard();
 });
 
-// --- Push decisions to Todoist API (if configured) & GitHub Private Queue ---
 async function pushDecisions() {
   const btn = document.getElementById("btn-push-actions");
   btn.disabled = true;
@@ -505,7 +513,6 @@ async function pushDecisions() {
 
   let syncedChannels = [];
   try {
-    // 1. Optional instant Todoist REST v2 execution
     if (runtimeCfg.tdToken) {
       const priMap = { p1: 4, p2: 3, p3: 2, p4: 1 };
       for (const [tid, mv] of Object.entries(decisions.taskMoves)) {
@@ -545,7 +552,6 @@ async function pushDecisions() {
       syncedChannels.push("Todoist trực tiếp");
     }
 
-    // 2. Encrypted Action Queue in Private GitHub Repo (for OneGx1 Pro sync)
     if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
       const encActions = await encryptLocalObject(payload, currentPin);
       const path = "inbox/mobile_actions_encrypted.json";
@@ -580,9 +586,8 @@ async function pushDecisions() {
     }
 
     if (syncedChannels.length === 0) {
-      // Copy compact command JSON to clipboard so user can paste into Gemini Remote chat in 1 tap!
       await navigator.clipboard.writeText(`Áp dụng quyết định Ops: ${JSON.stringify(payload)}`);
-      showToast("Đã chép lệnh! Dán vào chat Gemini hoặc mở ⚙ Cài đặt gắn GitHub.");
+      showToast("Đã chép lệnh! Dán vào chat Gemini hoặc mở ⚙ gắn GitHub/Todoist.");
     } else {
       showToast(`Đồng bộ thành công qua ${syncedChannels.join(" + ")}!`);
       decisions = { mitIds: decisions.mitIds, taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
@@ -598,23 +603,34 @@ async function pushDecisions() {
 
 document.getElementById("btn-push-actions").addEventListener("click", pushDecisions);
 
-// --- Unlock & Settings Lifecycle ---
 document.getElementById("unlock-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pin = document.getElementById("pin-input").value.trim();
+  const remember = document.getElementById("remember-device").checked;
   const errEl = document.getElementById("lock-error");
+  const submitBtn = e.target.querySelector("button[type='submit']");
   errEl.classList.add("hidden");
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Đang giải mã AES-256...";
   try {
     appState = await loadStateWithPin(pin);
     currentPin = pin;
     sessionStorage.setItem(SESSION_PIN_KEY, pin);
+    if (remember) {
+      localStorage.setItem(REMEMBER_PIN_KEY, btoa(encodeURIComponent(pin)));
+    } else {
+      localStorage.removeItem(REMEMBER_PIN_KEY);
+    }
     document.getElementById("lock-screen").classList.add("hidden");
     document.getElementById("app-shell").classList.remove("hidden");
     document.getElementById("quick-task-due").value = appState.evening_brief.tomorrow;
     renderDashboard();
   } catch (err) {
-    errEl.textContent = "Mã PIN không đúng hoặc chưa có gói dữ liệu mã hóa.";
+    errEl.textContent = err.message || "Không thể mở khóa.";
     errEl.classList.remove("hidden");
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Mở bảng điều khiển";
   }
 });
 
@@ -656,6 +672,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
 
 document.getElementById("btn-lock-now").addEventListener("click", () => {
   sessionStorage.removeItem(SESSION_PIN_KEY);
+  localStorage.removeItem(REMEMBER_PIN_KEY);
   currentPin = "";
   appState = null;
   document.getElementById("pin-input").value = "";
@@ -664,22 +681,30 @@ document.getElementById("btn-lock-now").addEventListener("click", () => {
   document.getElementById("lock-screen").classList.remove("hidden");
 });
 
-// Auto-unlock within same browser tab session if already unlocked
 (async () => {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=2").catch(() => {});
   }
-  const savedPin = sessionStorage.getItem(SESSION_PIN_KEY);
-  if (savedPin) {
+  let autoPin = sessionStorage.getItem(SESSION_PIN_KEY);
+  if (!autoPin) {
+    const rem = localStorage.getItem(REMEMBER_PIN_KEY);
+    if (rem) {
+      try {
+        autoPin = decodeURIComponent(atob(rem));
+      } catch (_) {}
+    }
+  }
+  if (autoPin) {
     try {
-      appState = await loadStateWithPin(savedPin);
-      currentPin = savedPin;
+      appState = await loadStateWithPin(autoPin);
+      currentPin = autoPin;
       document.getElementById("lock-screen").classList.add("hidden");
       document.getElementById("app-shell").classList.remove("hidden");
       document.getElementById("quick-task-due").value = appState.evening_brief.tomorrow;
       renderDashboard();
     } catch (_) {
       sessionStorage.removeItem(SESSION_PIN_KEY);
+      localStorage.removeItem(REMEMBER_PIN_KEY);
     }
   }
 })();
