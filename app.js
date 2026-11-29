@@ -1,6 +1,6 @@
-/* Ops Hub v4 — Real-Time Direct Todoist API v1 + Encrypted GitHub Private Sync */
+/* Ops Hub v5 — 100% Instant Live Two-Way Todoist API v1 + GitHub Private Sync (Zero Copy-Command) */
 
-const STORAGE_CFG_ENC = "herbert_ops_cfg_v4";
+const STORAGE_CFG_ENC = "herbert_ops_cfg_v5";
 const REMEMBER_PIN_KEY = "herbert_ops_remember_pin_v2";
 const SESSION_PIN_KEY = "herbert_ops_session_pin_v2";
 
@@ -17,14 +17,33 @@ const HABIT_KEYWORDS = [
 let currentPin = "";
 let appState = null;
 let runtimeCfg = { ghRepo: "", pwaRepo: "", ghToken: "", tdToken: "" };
+let isBusy = false;
 
-let decisions = {
-  mitIds: new Set(),
-  taskMoves: {},
-  zaloResolved: {},
-  webSyncedIds: new Set(),
-  newTasks: []
-};
+// Immediately purge any legacy v1..v4 Service Worker caches so stale copy-command code never runs again!
+(async function purgeLegacyCaches() {
+  try {
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+    if ("serviceWorker" in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+  } catch (_) {}
+})();
+
+function setLiveStatus(syncing, text) {
+  const badge = document.getElementById("live-indicator");
+  const ts = document.getElementById("sync-timestamp");
+  if (badge) {
+    badge.className = syncing ? "live-badge syncing" : "live-badge";
+    badge.innerHTML = syncing
+      ? `<span class="live-dot" style="background:#38bdf8;box-shadow:0 0 8px #38bdf8"></span> ĐANG ĐỒNG BỘ...`
+      : `<span class="live-dot"></span> LIVE TODOIST`;
+  }
+  if (ts && text) ts.textContent = text;
+}
 
 function showToast(msg, isError = false) {
   const el = document.getElementById("toast");
@@ -32,7 +51,8 @@ function showToast(msg, isError = false) {
   el.style.background = isError ? "#7f1d1d" : "#065f46";
   el.style.borderColor = isError ? "#ef4444" : "#10b981";
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 3600);
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
 }
 
 // --- UTF-8 Base64 & WebCrypto PBKDF2 + AES-256-GCM ---
@@ -118,13 +138,9 @@ function fmtShortDate(iso) {
   return `${Number(parts[2])}/${Number(parts[1])}`;
 }
 
-function nowLabelVN(suffix = "Todoist Trực tiếp") {
+function nowTimeStr() {
   const now = new Date();
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  const dd = String(now.getDate()).padStart(2, "0");
-  const mo = String(now.getMonth() + 1).padStart(2, "0");
-  return `${hh}:${mm} · ${dd}/${mo}/${now.getFullYear()} (${suffix})`;
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
 }
 
 // --- GitHub API helpers ---
@@ -167,7 +183,7 @@ async function ghPutJson(repo, path, obj, message, token) {
   return await putRes.json();
 }
 
-// --- Live Todoist API v1 Direct Sync (0.2s real-time!) ---
+// --- Live Todoist API v1 Direct Engine ---
 function isWorkOrStudyTask(t) {
   const titleLow = (t.content || "").toLowerCase();
   if (HABIT_KEYWORDS.some((k) => titleLow.includes(k))) return false;
@@ -181,77 +197,122 @@ function isWorkOrStudyTask(t) {
   return true;
 }
 
-async function refreshFromLiveTodoist(state) {
-  if (!runtimeCfg.tdToken) return state;
-  const res = await fetch("https://api.todoist.com/api/v1/tasks?limit=200", {
+async function tdFetch(path, method = "GET", body = null) {
+  if (!runtimeCfg.tdToken) throw new Error("Chưa nạp khóa Todoist Live");
+  const opts = {
+    method,
     headers: { Authorization: `Bearer ${runtimeCfg.tdToken}` },
     cache: "no-store"
-  });
-  if (!res.ok) return state;
-  const data = await res.json();
-  const tasks = data.results || [];
-
-  const { today, tomorrow } = todayTomorrowVN();
-  const numToPri = { 4: "p1", 3: "p2", 2: "p3", 1: "p4" };
-  const priRank = { p1: 1, p2: 2, p3: 3, p4: 4 };
-
-  const inboxItems = [];
-  const workOpen = [];
-
-  for (const t of tasks) {
-    if (t.project_id === PROJECT_INBOX) {
-      inboxItems.push({ todoist_id: t.id, title: t.content, added_at: t.added_at });
-      continue;
-    }
-    if (!isWorkOrStudyTask(t)) continue;
-    const labels = (t.labels || []).map((l) => l.toLowerCase());
-    if (labels.includes("waiting")) continue;
-
-    const pri = numToPri[t.priority] || "p4";
-    const due = t.due && t.due.date ? String(t.due.date).slice(0, 10) : null;
-    let ageDays = 0;
-    if (t.added_at) {
-      ageDays = Math.max(0, Math.floor((Date.now() - Date.parse(t.added_at)) / 86400000));
-    }
-    workOpen.push({
-      id: t.id,
-      todoist_id: t.id,
-      title: t.content,
-      priority: pri,
-      due,
-      labels: t.labels || [],
-      age_days: ageDays,
-      reschedule_count: 0
-    });
-  }
-
-  workOpen.sort((a, b) => {
-    const pa = priRank[a.priority] || 4;
-    const pb = priRank[b.priority] || 4;
-    if (pa !== pb) return pa - pb;
-    return (a.due || "9999-12-31").localeCompare(b.due || "9999-12-31");
-  });
-
-  const p1Work = workOpen.filter((t) => t.priority === "p1");
-  const dueUrgent = workOpen.filter((t) => t.due && t.due <= tomorrow);
-  const stales = workOpen.filter((t) => t.age_days >= 14);
-
-  state.evening_brief.today = today;
-  state.evening_brief.tomorrow = tomorrow;
-  state.evening_brief.p1_work_tasks = p1Work;
-  state.evening_brief.candidates_for_tomorrow_mit = dueUrgent;
-  state.evening_brief.inbox_items = inboxItems;
-  state.evening_brief.stale_or_rescheduled_tasks = stales.slice(0, 8);
-  state.evening_brief.guardrail_alerts = {
-    p1_overload: p1Work.length > 3,
-    p1_count: p1Work.length,
-    due_pileup_overload: dueUrgent.length > 5,
-    due_through_tomorrow_count: dueUrgent.length,
-    inbox_nonzero: inboxItems.length > 0,
-    stale_count: stales.length
   };
-  state.generated_at_label = nowLabelVN("Live Todoist");
-  return state;
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(`https://api.todoist.com/api/v1${path}`, opts);
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    throw new Error(`Todoist HTTP ${res.status}: ${t.slice(0, 80)}`);
+  }
+  if (res.status === 204) return null;
+  return await res.json();
+}
+
+async function refreshLiveTodoist() {
+  if (!appState || !runtimeCfg.tdToken) return;
+  setLiveStatus(true);
+  try {
+    const data = await tdFetch("/tasks?limit=200");
+    const tasks = data.results || [];
+
+    const { today, tomorrow } = todayTomorrowVN();
+    const numToPri = { 4: "p1", 3: "p2", 2: "p3", 1: "p4" };
+    const priRank = { p1: 1, p2: 2, p3: 3, p4: 4 };
+
+    const inboxItems = [];
+    const workOpen = [];
+
+    for (const t of tasks) {
+      if (t.project_id === PROJECT_INBOX) {
+        inboxItems.push({ todoist_id: t.id, title: t.content, added_at: t.added_at });
+        continue;
+      }
+      if (!isWorkOrStudyTask(t)) continue;
+      const labels = (t.labels || []).map((l) => l.toLowerCase());
+      const isWaiting = labels.includes("waiting");
+
+      const pri = numToPri[t.priority] || "p4";
+      const due = t.due && t.due.date ? String(t.due.date).slice(0, 10) : null;
+      let ageDays = 0;
+      if (t.added_at) {
+        ageDays = Math.max(0, Math.floor((Date.now() - Date.parse(t.added_at)) / 86400000));
+      }
+      workOpen.push({
+        id: t.id,
+        todoist_id: t.id,
+        title: t.content,
+        priority: pri,
+        due,
+        labels: t.labels || [],
+        is_waiting: isWaiting,
+        age_days: ageDays
+      });
+    }
+
+    workOpen.sort((a, b) => {
+      const pa = priRank[a.priority] || 4;
+      const pb = priRank[b.priority] || 4;
+      if (pa !== pb) return pa - pb;
+      return (a.due || "9999-12-31").localeCompare(b.due || "9999-12-31");
+    });
+
+    const activeNonWaiting = workOpen.filter((t) => !t.is_waiting);
+    const p1Work = activeNonWaiting.filter((t) => t.priority === "p1");
+    const dueUrgent = activeNonWaiting.filter((t) => t.due && t.due <= tomorrow);
+    const upcomingWeek = activeNonWaiting.filter((t) => !t.due || t.due > tomorrow);
+    const stales = activeNonWaiting.filter((t) => t.age_days >= 14);
+
+    appState.evening_brief.today = today;
+    appState.evening_brief.tomorrow = tomorrow;
+    appState.evening_brief.p1_work_tasks = p1Work;
+    appState.evening_brief.candidates_for_tomorrow_mit = dueUrgent;
+    appState.evening_brief.upcoming_work_tasks = upcomingWeek;
+    appState.evening_brief.inbox_items = inboxItems;
+    appState.evening_brief.stale_or_rescheduled_tasks = stales.slice(0, 8);
+    appState.evening_brief.guardrail_alerts = {
+      p1_overload: p1Work.length > 3,
+      p1_count: p1Work.length,
+      due_pileup_overload: dueUrgent.length > 5,
+      due_through_tomorrow_count: dueUrgent.length,
+      inbox_nonzero: inboxItems.length > 0,
+      stale_count: stales.length
+    };
+    setLiveStatus(false, `Đồng bộ lúc ${nowTimeStr()}`);
+    renderDashboard();
+  } catch (err) {
+    setLiveStatus(false, `Lỗi kết nối: ${err.message}`);
+  }
+}
+
+async function saveEncryptedStateBackground(actionLog = null) {
+  if (!runtimeCfg.ghRepo || !runtimeCfg.ghToken || !currentPin) return;
+  try {
+    if (actionLog) {
+      const encAct = await encryptLocalObject(actionLog, currentPin);
+      await ghPutJson(
+        runtimeCfg.ghRepo,
+        `inbox/actions_${Date.now()}.json`,
+        encAct,
+        "Live mobile Zalo/Web update",
+        runtimeCfg.ghToken
+      );
+    }
+    appState.generated_at_iso = new Date().toISOString();
+    const env = await encryptLocalObject(appState, currentPin);
+    await ghPutJson(runtimeCfg.ghRepo, "web/data/encrypted_state.json", env, "Live state sync", runtimeCfg.ghToken);
+    if (runtimeCfg.pwaRepo) {
+      await ghPutJson(runtimeCfg.pwaRepo, "data/encrypted_state.json", env, "Live state sync", runtimeCfg.ghToken);
+    }
+  } catch (_) {}
 }
 
 async function loadStateWithPin(pin) {
@@ -264,27 +325,20 @@ async function loadStateWithPin(pin) {
   }
 
   let envelope = null;
-
-  // Always check static CDN AND GitHub Private Repo to get latest sync_bridge (including tdToken!)
   const resStatic = await fetch(`./data/encrypted_state.json?t=${Date.now()}`, { cache: "no-store" });
-  if (resStatic.ok) {
-    envelope = await resStatic.json();
-  }
+  if (resStatic.ok) envelope = await resStatic.json();
 
   if (!envelope && runtimeCfg.ghRepo && runtimeCfg.ghToken) {
     const remote = await ghGetJson(runtimeCfg.ghRepo, "web/data/encrypted_state.json", runtimeCfg.ghToken);
     if (remote && remote.data) envelope = remote.data;
   }
-
-  if (!envelope) {
-    throw new Error("Không tải được gói dữ liệu mã hóa. Kiểm tra kết nối mạng.");
-  }
+  if (!envelope) throw new Error("Không tải được gói dữ liệu mã hóa.");
 
   let state;
   try {
     state = await decryptEnvelope(envelope, pin);
   } catch (_) {
-    throw new Error("Mã mở khóa không đúng. Bấm biểu tượng 👁 để kiểm tra ký tự vừa nhập.");
+    throw new Error("Mã mở khóa không đúng. Bấm 👁 để kiểm tra ký tự.");
   }
 
   if (state.sync_bridge) {
@@ -294,7 +348,6 @@ async function loadStateWithPin(pin) {
       ghToken: state.sync_bridge.ghToken || runtimeCfg.ghToken || "",
       tdToken: state.sync_bridge.tdToken || runtimeCfg.tdToken || ""
     };
-    // Also check Private Repo if it has an even newer envelope (e.g. Zalo/Web ledger resolved)
     if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
       try {
         const fresher = await ghGetJson(runtimeCfg.ghRepo, "web/data/encrypted_state.json", runtimeCfg.ghToken);
@@ -313,44 +366,56 @@ async function loadStateWithPin(pin) {
     localStorage.setItem(STORAGE_CFG_ENC, JSON.stringify(encCfg));
   }
 
-  // Pull real-time tasks straight from Todoist API v1!
-  try {
-    state = await refreshFromLiveTodoist(state);
-  } catch (_) {}
-
-  return state;
+  appState = state;
+  await refreshLiveTodoist();
+  return appState;
 }
 
-function countDecisions() {
-  return (
-    Object.keys(decisions.taskMoves).length +
-    Object.keys(decisions.zaloResolved).length +
-    decisions.webSyncedIds.size +
-    decisions.newTasks.length
-  );
-}
-
-function updateActionBar() {
-  const total = countDecisions();
-  const bar = document.getElementById("action-bar");
-  document.getElementById("pending-count").textContent = String(total);
-  bar.classList.toggle("hidden", total === 0);
-
-  const mitCount = decisions.mitIds.size;
-  const pillMit = document.getElementById("pill-mit");
-  document.getElementById("val-mit").textContent = `${mitCount} / 3`;
-  pillMit.className = "metric-pill " + (mitCount >= 1 && mitCount <= 3 ? "ok" : mitCount > 3 ? "danger" : "warn");
+// --- Render Dashboard ---
+function renderTaskCard(task, tomorrow, plus1, plus2) {
+  const isP1 = task.priority === "p1";
+  const div = document.createElement("div");
+  div.className = "task-card" + (isP1 ? " mit-selected" : "");
+  div.innerHTML = `
+    <div class="card-top">
+      <p class="card-title">${escapeHtml(task.title)}</p>
+    </div>
+    <div class="badges-row">
+      <span class="pill ${task.priority}">${task.priority.toUpperCase()}</span>
+      <span class="pill">Hạn: ${fmtShortDate(task.due)}</span>
+    </div>
+    <div class="chip-actions">
+      <button class="chip ${isP1 ? "active-mit" : ""}" data-live="toggle-mit" data-id="${task.id}" data-pri="${task.priority}">
+        ${isP1 ? "★ Đang là MIT P1" : "☆ Đặt MIT P1"}
+      </button>
+      <button class="chip" data-live="move" data-id="${task.id}" data-date="${tomorrow}">
+        Hạn ${fmtShortDate(tomorrow)}
+      </button>
+      <button class="chip" data-live="move" data-id="${task.id}" data-date="${plus1}">
+        Dời ${fmtShortDate(plus1)}
+      </button>
+      <button class="chip" data-live="move" data-id="${task.id}" data-date="${plus2}">
+        Dời ${fmtShortDate(plus2)}
+      </button>
+      <button class="chip" data-live="waiting" data-id="${task.id}">
+        @waiting
+      </button>
+      <button class="chip" data-live="done" data-id="${task.id}">
+        ✓ Hoàn thành
+      </button>
+    </div>
+  `;
+  return div;
 }
 
 function renderDashboard() {
   if (!appState) return;
   const eb = appState.evening_brief;
 
-  document.getElementById("sync-timestamp").textContent = `Cập nhật: ${appState.generated_at_label || eb.today}`;
-
-  if (decisions.mitIds.size === 0 && Object.keys(decisions.taskMoves).length === 0) {
-    (eb.p1_work_tasks || []).slice(0, 3).forEach((t) => decisions.mitIds.add(t.id));
-  }
+  const p1Count = (eb.p1_work_tasks || []).length;
+  const pillMit = document.getElementById("pill-mit");
+  document.getElementById("val-mit").textContent = `${p1Count} / 3`;
+  pillMit.className = "metric-pill " + (p1Count >= 1 && p1Count <= 3 ? "ok" : p1Count > 3 ? "danger" : "warn");
 
   const pileCount = eb.guardrail_alerts.due_through_tomorrow_count || 0;
   document.getElementById("val-pileup").textContent = String(pileCount);
@@ -368,62 +433,27 @@ function renderDashboard() {
   const webCount = (eb.web_sync_pending || []).length;
   document.getElementById("badge-web").textContent = String(webCount);
 
+  const tomorrow = eb.tomorrow;
+  const plus1 = addDaysIso(tomorrow, 1);
+  const plus2 = addDaysIso(tomorrow, 2);
+
+  // Urgent due <= tomorrow
   const candidates = eb.candidates_for_tomorrow_mit || [];
   document.getElementById("count-candidates").textContent = `${candidates.length} việc`;
   const mitContainer = document.getElementById("mit-list");
   mitContainer.innerHTML = "";
-
-  const baseTomorrow = eb.tomorrow;
-  const plus2 = addDaysIso(baseTomorrow, 1);
-  const plus3 = addDaysIso(baseTomorrow, 2);
-
   if (candidates.length === 0) {
-    mitContainer.innerHTML = `<div class="task-card"><p class="helper-note">Tuyệt vời! Không còn việc dồn hạn hôm nay/ngày mai.</p></div>`;
+    mitContainer.innerHTML = `<div class="task-card"><p class="helper-note">Không còn việc dồn hạn hôm nay/ngày mai!</p></div>`;
+  } else {
+    candidates.forEach((t) => mitContainer.appendChild(renderTaskCard(t, tomorrow, plus1, plus2)));
   }
 
-  candidates.forEach((task) => {
-    const isMit = decisions.mitIds.has(task.id);
-    const mv = decisions.taskMoves[task.id];
-    const card = document.createElement("div");
-    card.className = "task-card" + (isMit ? " mit-selected" : "") + (mv && mv.action === "done" ? " actioned" : "");
-
-    let decisionBadge = "";
-    if (mv) {
-      if (mv.action === "done") decisionBadge = `<span class="pill decision">✓ Sẽ đóng hoàn thành</span>`;
-      else if (mv.action === "waiting") decisionBadge = `<span class="pill decision">⏳ Chuyển @waiting</span>`;
-      else if (mv.date) decisionBadge = `<span class="pill decision">→ Hạn ${fmtShortDate(mv.date)} (${(mv.priority || task.priority).toUpperCase()})</span>`;
-      else if (mv.priority) decisionBadge = `<span class="pill decision">Ưu tiên → ${mv.priority.toUpperCase()}</span>`;
-    }
-
-    card.innerHTML = `
-      <div class="card-top">
-        <p class="card-title">${escapeHtml(task.title)}</p>
-      </div>
-      <div class="badges-row">
-        <span class="pill ${task.priority}">${task.priority.toUpperCase()}</span>
-        <span class="pill">Hạn: ${fmtShortDate(task.due)}</span>
-        ${decisionBadge}
-      </div>
-      <div class="chip-actions">
-        <button class="chip ${isMit ? "active-mit" : ""}" data-act="toggle-mit" data-id="${task.id}">
-          ${isMit ? "★ MIT P1" : "☆ Chọn MIT"}
-        </button>
-        <button class="chip ${mv && mv.date === plus2 ? "active-move" : ""}" data-act="move-date" data-id="${task.id}" data-date="${plus2}">
-          Dời ${fmtShortDate(plus2)}
-        </button>
-        <button class="chip ${mv && mv.date === plus3 ? "active-move" : ""}" data-act="move-date" data-id="${task.id}" data-date="${plus3}">
-          Dời ${fmtShortDate(plus3)}
-        </button>
-        <button class="chip ${mv && mv.action === "waiting" ? "active-move" : ""}" data-act="waiting" data-id="${task.id}">
-          @waiting
-        </button>
-        <button class="chip ${mv && mv.action === "done" ? "active-done" : ""}" data-act="done" data-id="${task.id}">
-          ✓ Xong
-        </button>
-      </div>
-    `;
-    mitContainer.appendChild(card);
-  });
+  // Upcoming work tasks (> tomorrow)
+  const upcoming = eb.upcoming_work_tasks || [];
+  document.getElementById("count-upcoming").textContent = `${upcoming.length} việc`;
+  const upContainer = document.getElementById("upcoming-list");
+  upContainer.innerHTML = "";
+  upcoming.slice(0, 18).forEach((t) => upContainer.appendChild(renderTaskCard(t, tomorrow, plus1, plus2)));
 
   // Inbox block
   const inboxSec = document.getElementById("inbox-section");
@@ -432,18 +462,15 @@ function renderDashboard() {
   if (inboxCount > 0) {
     inboxSec.classList.remove("hidden");
     eb.inbox_items.forEach((it) => {
-      const mv = decisions.taskMoves[it.todoist_id];
       const div = document.createElement("div");
       div.className = "task-card";
       div.innerHTML = `
         <p class="card-title">${escapeHtml(it.title)}</p>
-        <div class="badges-row">
-          <span class="pill">Inbox</span>
-          ${mv ? `<span class="pill decision">${mv.action === "done" ? "✓ Đã xong" : "→ Lên lịch " + fmtShortDate(mv.date)}</span>` : ""}
-        </div>
+        <div class="badges-row"><span class="pill">Inbox</span></div>
         <div class="chip-actions">
-          <button class="chip ${mv && mv.date === plus2 ? "active-move" : ""}" data-act="move-date" data-id="${it.todoist_id}" data-date="${plus2}">Lên lịch ${fmtShortDate(plus2)}</button>
-          <button class="chip ${mv && mv.action === "done" ? "active-done" : ""}" data-act="done" data-id="${it.todoist_id}">✓ Làm xong (&lt;2p)</button>
+          <button class="chip" data-live="move" data-id="${it.todoist_id}" data-date="${tomorrow}">Lên lịch ${fmtShortDate(tomorrow)}</button>
+          <button class="chip" data-live="move" data-id="${it.todoist_id}" data-date="${plus1}">Lên lịch ${fmtShortDate(plus1)}</button>
+          <button class="chip" data-live="done" data-id="${it.todoist_id}">✓ Hoàn thành</button>
         </div>
       `;
       inboxList.appendChild(div);
@@ -460,7 +487,6 @@ function renderDashboard() {
   if (stales.length > 0) {
     staleSec.classList.remove("hidden");
     stales.forEach((st) => {
-      const mv = decisions.taskMoves[st.todoist_id];
       const div = document.createElement("div");
       div.className = "task-card";
       div.innerHTML = `
@@ -468,11 +494,10 @@ function renderDashboard() {
         <div class="badges-row">
           <span class="pill ${st.priority}">${st.priority.toUpperCase()}</span>
           <span class="pill">Ngâm ${st.age_days} ngày</span>
-          ${mv ? `<span class="pill decision">→ ${mv.action}</span>` : ""}
         </div>
         <div class="chip-actions">
-          <button class="chip ${mv && mv.action === "waiting" ? "active-move" : ""}" data-act="waiting" data-id="${st.todoist_id}">Giao Học vụ (@waiting &amp; hạ P2)</button>
-          <button class="chip ${mv && mv.action === "done" ? "active-done" : ""}" data-act="done" data-id="${st.todoist_id}">✓ Đóng dứt điểm</button>
+          <button class="chip" data-live="waiting" data-id="${st.todoist_id}">Giao Học vụ (@waiting &amp; hạ P2)</button>
+          <button class="chip" data-live="done" data-id="${st.todoist_id}">✓ Đóng hoàn thành</button>
         </div>
       `;
       staleList.appendChild(div);
@@ -488,19 +513,17 @@ function renderDashboard() {
     zaloList.innerHTML = `<div class="task-card"><p class="helper-note">Không còn mục [?] nào đang chờ xác nhận từ Zalo.</p></div>`;
   } else {
     eb.zalo_confirm_pending.forEach((zc) => {
-      const dec = decisions.zaloResolved[zc.id];
       const div = document.createElement("div");
       div.className = "task-card";
       div.innerHTML = `
         <div class="badges-row">
           ${zc.school_name ? `<span class="pill school">${escapeHtml(zc.school_name)}</span>` : `<span class="pill">Zalo Giáo vụ</span>`}
-          ${dec ? `<span class="pill decision">→ ${dec.label}</span>` : ""}
         </div>
         <p class="card-title" style="margin-bottom:10px">${escapeHtml(zc.content)}</p>
         <div class="chip-actions">
-          <button class="chip ${dec && dec.action === "create_task" ? "active-mit" : ""}" data-zalo="create_task" data-zid="${zc.id}" data-text="${escapeAttr(zc.content)}">+ Tạo Task P2</button>
-          <button class="chip ${dec && dec.action === "done" ? "active-done" : ""}" data-zalo="done" data-zid="${zc.id}">✓ Đã rõ / Đã xử lý</button>
-          <button class="chip ${dec && dec.action === "skip" ? "active-move" : ""}" data-zalo="skip" data-zid="${zc.id}">Bỏ qua</button>
+          <button class="chip active-mit" data-zalo-live="create_task" data-zid="${zc.id}" data-text="${escapeAttr(zc.content)}">+ Tạo Task Todoist Live</button>
+          <button class="chip" data-zalo-live="done" data-zid="${zc.id}">✓ Đã xử lý</button>
+          <button class="chip" data-zalo-live="skip" data-zid="${zc.id}">Ẩn</button>
         </div>
       `;
       zaloList.appendChild(div);
@@ -514,9 +537,8 @@ function renderDashboard() {
     webList.innerHTML = `<div class="task-card"><p class="helper-note">Tất cả mục Bonus / TKB đã được đối soát lên Web AVS!</p></div>`;
   } else {
     eb.web_sync_pending.forEach((wl) => {
-      const checked = decisions.webSyncedIds.has(wl.id);
       const div = document.createElement("div");
-      div.className = "task-card" + (checked ? " mit-selected" : "");
+      div.className = "task-card";
       div.innerHTML = `
         <div class="badges-row">
           <span class="pill">${escapeHtml(wl.action_type)}</span>
@@ -525,16 +547,12 @@ function renderDashboard() {
         </div>
         <p class="card-title" style="margin-bottom:10px">${escapeHtml(wl.summary)}</p>
         <div class="chip-actions">
-          <button class="chip ${checked ? "active-done" : ""}" data-webid="${wl.id}">
-            ${checked ? "✓ Đã cập nhật lên Web AVS" : "Đánh dấu: Đã lên Web AVS"}
-          </button>
+          <button class="chip" data-web-live="${wl.id}">✓ Xác nhận đã lên Web AVS</button>
         </div>
       `;
       webList.appendChild(div);
     });
   }
-
-  updateActionBar();
 }
 
 function escapeHtml(s) {
@@ -548,12 +566,8 @@ function escapeAttr(s) {
   return escapeHtml(s).replace(/"/g, "&quot;");
 }
 
-document.getElementById("btn-toggle-pin").addEventListener("click", () => {
-  const inp = document.getElementById("pin-input");
-  inp.type = inp.type === "password" ? "text" : "password";
-});
-
-document.addEventListener("click", (e) => {
+// --- INSTANT LIVE ACTION HANDLERS ---
+document.addEventListener("click", async (e) => {
   const tabBtn = e.target.closest(".tab-btn");
   if (tabBtn) {
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
@@ -564,246 +578,172 @@ document.addEventListener("click", (e) => {
   }
 
   const chip = e.target.closest(".chip");
-  if (!chip) return;
+  if (!chip || isBusy) return;
 
-  if (chip.dataset.act === "toggle-mit") {
+  // 1. Live Todoist Task Actions
+  if (chip.dataset.live) {
+    const act = chip.dataset.live;
     const id = chip.dataset.id;
-    if (decisions.mitIds.has(id)) {
-      decisions.mitIds.delete(id);
-      decisions.taskMoves[id] = { action: "priority", priority: "p2" };
-    } else {
-      if (decisions.mitIds.size >= 3) {
-        showToast("Luật Eisenhower: Tối đa 3 việc MIT (P1) trong ngày!", true);
-        return;
+    isBusy = true;
+    chip.disabled = true;
+    setLiveStatus(true);
+    try {
+      if (act === "toggle-mit") {
+        const curP1Count = (appState.evening_brief.p1_work_tasks || []).length;
+        const currentlyP1 = chip.dataset.pri === "p1";
+        if (!currentlyP1 && curP1Count >= 3) {
+          showToast("Luật Eisenhower: Đã đủ 3 việc MIT (P1)! Hãy hạ 1 việc trước.", true);
+          setLiveStatus(false);
+          isBusy = false;
+          chip.disabled = false;
+          return;
+        }
+        await tdFetch(`/tasks/${id}`, "POST", {
+          priority: currentlyP1 ? 3 : 4,
+          due_date: appState.evening_brief.tomorrow
+        });
+        showToast(currentlyP1 ? "Đã hạ xuống P2 trên Todoist!" : "★ Đã đặt làm MIT P1 trên Todoist!");
+      } else if (act === "move") {
+        await tdFetch(`/tasks/${id}`, "POST", {
+          due_date: chip.dataset.date,
+          priority: 3
+        });
+        showToast(`Đã dời sang ${fmtShortDate(chip.dataset.date)} trên Todoist!`);
+      } else if (act === "waiting") {
+        await tdFetch(`/tasks/${id}`, "POST", {
+          priority: 3,
+          labels: ["waiting", "zalo"]
+        });
+        showToast("Đã gắn @waiting trên Todoist!");
+      } else if (act === "done") {
+        await tdFetch(`/tasks/${id}/close`, "POST");
+        showToast("✓ Đã hoàn thành trên Todoist!");
       }
-      decisions.mitIds.add(id);
-      decisions.taskMoves[id] = { action: "mit", date: appState.evening_brief.tomorrow, priority: "p1" };
+      await refreshLiveTodoist();
+    } catch (err) {
+      showToast(`Lỗi Live: ${err.message}`, true);
+      setLiveStatus(false);
+    } finally {
+      isBusy = false;
+      chip.disabled = false;
     }
-    renderDashboard();
-  } else if (chip.dataset.act === "move-date") {
-    const id = chip.dataset.id;
-    decisions.mitIds.delete(id);
-    decisions.taskMoves[id] = { action: "move", date: chip.dataset.date, priority: "p2" };
-    renderDashboard();
-  } else if (chip.dataset.act === "waiting") {
-    const id = chip.dataset.id;
-    decisions.mitIds.delete(id);
-    decisions.taskMoves[id] = { action: "waiting", priority: "p2" };
-    renderDashboard();
-  } else if (chip.dataset.act === "done") {
-    const id = chip.dataset.id;
-    decisions.mitIds.delete(id);
-    decisions.taskMoves[id] = { action: "done" };
-    renderDashboard();
-  } else if (chip.dataset.zalo) {
+    return;
+  }
+
+  // 2. Live Zalo [?] Actions
+  if (chip.dataset.zaloLive) {
     const zid = Number(chip.dataset.zid);
-    const act = chip.dataset.zalo;
-    const labels = { create_task: "Tạo Task P2", done: "Đã xử lý", skip: "Bỏ qua" };
-    decisions.zaloResolved[zid] = { action: act, label: labels[act], content: chip.dataset.text || "" };
+    const act = chip.dataset.zaloLive;
+    isBusy = true;
+    setLiveStatus(true);
+    try {
+      if (act === "create_task") {
+        const cleanTitle = (chip.dataset.text || "").replace(/^\[?\?\]?\s*/, "").slice(0, 180);
+        await tdFetch("/tasks", "POST", {
+          content: cleanTitle,
+          project_id: PROJECT_OPS,
+          priority: 3,
+          due_date: appState.evening_brief.tomorrow,
+          labels: ["zalo"]
+        });
+      }
+      appState.evening_brief.zalo_confirm_pending = (appState.evening_brief.zalo_confirm_pending || []).filter(
+        (z) => z.id !== zid
+      );
+      renderDashboard();
+      await refreshLiveTodoist();
+      saveEncryptedStateBackground({
+        submitted_at: new Date().toISOString(),
+        zalo_resolved: { [zid]: { action: act } },
+        web_synced_ids: []
+      });
+      showToast(act === "create_task" ? "✓ Đã tạo Task trên Todoist & đóng mục [?]!" : "✓ Đã xử lý mục [?]!");
+    } catch (err) {
+      showToast(`Lỗi: ${err.message}`, true);
+    } finally {
+      isBusy = false;
+      setLiveStatus(false);
+    }
+    return;
+  }
+
+  // 3. Live Web AVS Sync Ledger
+  if (chip.dataset.webLive) {
+    const wid = Number(chip.dataset.webLive);
+    appState.evening_brief.web_sync_pending = (appState.evening_brief.web_sync_pending || []).filter(
+      (w) => w.id !== wid
+    );
     renderDashboard();
-  } else if (chip.dataset.webid) {
-    const wid = Number(chip.dataset.webid);
-    if (decisions.webSyncedIds.has(wid)) decisions.webSyncedIds.delete(wid);
-    else decisions.webSyncedIds.add(wid);
-    renderDashboard();
+    saveEncryptedStateBackground({
+      submitted_at: new Date().toISOString(),
+      zalo_resolved: {},
+      web_synced_ids: [wid]
+    });
+    showToast("✓ Đã ghi nhận đồng bộ Web AVS!");
   }
 });
 
-document.getElementById("btn-auto-spread").addEventListener("click", () => {
-  if (!appState) return;
+// Bulk Live Spread
+document.getElementById("btn-auto-spread").addEventListener("click", async () => {
+  if (!appState || isBusy) return;
   const eb = appState.evening_brief;
-  const candidates = eb.candidates_for_tomorrow_mit || [];
-  let idx = 0;
-  candidates.forEach((t) => {
-    if (decisions.mitIds.has(t.id)) {
-      decisions.taskMoves[t.id] = { action: "mit", date: eb.tomorrow, priority: "p1" };
-    } else {
-      const offset = (idx % 3) + 1;
-      const targetDate = addDaysIso(eb.tomorrow, offset);
-      decisions.taskMoves[t.id] = { action: "move", date: targetDate, priority: "p2" };
-      idx++;
-    }
-  });
-  showToast(`Đã giữ ${decisions.mitIds.size} MIT và rải đều ${idx} việc sang 3 ngày kế tiếp!`);
-  renderDashboard();
+  const nonMit = (eb.candidates_for_tomorrow_mit || []).filter((t) => t.priority !== "p1");
+  if (nonMit.length === 0) {
+    showToast("Không có việc P2/P3 nào dồn hạn cần rải!");
+    return;
+  }
+  isBusy = true;
+  setLiveStatus(true);
+  try {
+    await Promise.all(
+      nonMit.map((t, idx) => {
+        const targetDate = addDaysIso(eb.tomorrow, (idx % 3) + 1);
+        return tdFetch(`/tasks/${t.id}`, "POST", { due_date: targetDate, priority: 3 });
+      })
+    );
+    await refreshLiveTodoist();
+    showToast(`⚡ Đã rải Live ${nonMit.length} việc sang 3 ngày kế tiếp trên Todoist!`);
+  } catch (err) {
+    showToast(`Lỗi rải lịch: ${err.message}`, true);
+    setLiveStatus(false);
+  } finally {
+    isBusy = false;
+  }
 });
 
-document.getElementById("quick-add-form").addEventListener("submit", (e) => {
+// Instant Live Quick Add
+document.getElementById("quick-add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const titleEl = document.getElementById("quick-task-title");
   const priEl = document.getElementById("quick-task-pri");
   const dueEl = document.getElementById("quick-task-due");
   const title = titleEl.value.trim();
-  if (!title) return;
-  decisions.newTasks.push({
-    title,
-    priority: priEl.value,
-    due_date: dueEl.value || appState.evening_brief.tomorrow
-  });
-  titleEl.value = "";
-  showToast("Đã thêm vào hàng đợi đồng bộ!");
-  updateActionBar();
-});
-
-document.getElementById("btn-reset-actions").addEventListener("click", () => {
-  decisions = { mitIds: new Set(), taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
-  renderDashboard();
-});
-
-async function pushDecisions() {
-  const btn = document.getElementById("btn-push-actions");
-  btn.disabled = true;
-  btn.textContent = "Đang đồng bộ...";
-
-  const payload = {
-    submitted_at: new Date().toISOString(),
-    mit_ids: Array.from(decisions.mitIds),
-    task_moves: decisions.taskMoves,
-    zalo_resolved: decisions.zaloResolved,
-    web_synced_ids: Array.from(decisions.webSyncedIds),
-    new_tasks: decisions.newTasks
-  };
-
-  let syncedChannels = [];
+  if (!title || isBusy) return;
+  const priMap = { p1: 4, p2: 3, p3: 2, p4: 1 };
+  isBusy = true;
+  setLiveStatus(true);
   try {
-    // 1. Direct Todoist API v1 execution (parallel, ~0.3s!)
-    if (runtimeCfg.tdToken) {
-      const priMap = { p1: 4, p2: 3, p3: 2, p4: 1 };
-      const tdCalls = [];
-
-      for (const [tid, mv] of Object.entries(decisions.taskMoves)) {
-        if (String(tid).startsWith("new_")) continue;
-        if (mv.action === "done") {
-          tdCalls.push(
-            fetch(`https://api.todoist.com/api/v1/tasks/${tid}/close`, {
-              method: "POST",
-              headers: { Authorization: `Bearer ${runtimeCfg.tdToken}` }
-            })
-          );
-        } else {
-          const body = {};
-          if (mv.priority) body.priority = priMap[mv.priority] || 3;
-          if (mv.date) body.due_date = mv.date;
-          if (mv.action === "waiting") body.labels = ["waiting", "zalo"];
-          tdCalls.push(
-            fetch(`https://api.todoist.com/api/v1/tasks/${tid}`, {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${runtimeCfg.tdToken}`,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify(body)
-            })
-          );
-        }
-      }
-
-      // Create tasks from Quick Add
-      for (const nt of decisions.newTasks) {
-        tdCalls.push(
-          fetch("https://api.todoist.com/api/v1/tasks", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${runtimeCfg.tdToken}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-              content: nt.title,
-              project_id: PROJECT_OPS,
-              priority: priMap[nt.priority] || 3,
-              due_date: nt.due_date
-            })
-          })
-        );
-      }
-
-      // Create tasks from Zalo [?] "+ Tạo Task P2"
-      for (const zinfo of Object.values(decisions.zaloResolved)) {
-        if (zinfo.action === "create_task" && zinfo.content) {
-          const cleanTitle = zinfo.content.replace(/^\[?\?\]?\s*/, "").slice(0, 180);
-          tdCalls.push(
-            fetch("https://api.todoist.com/api/v1/tasks", {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${runtimeCfg.tdToken}`,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                content: cleanTitle,
-                project_id: PROJECT_OPS,
-                priority: 3,
-                due_date: appState.evening_brief.tomorrow,
-                labels: ["zalo"]
-              })
-            })
-          );
-        }
-      }
-
-      const results = await Promise.all(tdCalls);
-      const failed = results.find((r) => !r.ok);
-      if (failed) throw new Error(`Todoist API trả về mã ${failed.status}`);
-      syncedChannels.push("Todoist Trực tiếp");
-    }
-
-    // 2. Also update Zalo [?] & Web AVS ledger on GitHub Private Repo
-    const hasZaloOrWeb = Object.keys(decisions.zaloResolved).length > 0 || decisions.webSyncedIds.size > 0;
-    appState.evening_brief.zalo_confirm_pending = (appState.evening_brief.zalo_confirm_pending || []).filter(
-      (zc) => !decisions.zaloResolved[zc.id]
-    );
-    appState.evening_brief.web_sync_pending = (appState.evening_brief.web_sync_pending || []).filter(
-      (wl) => !decisions.webSyncedIds.has(wl.id)
-    );
-
-    // Pull fresh live Todoist state immediately so UI matches real Todoist 100%!
-    if (runtimeCfg.tdToken) {
-      appState = await refreshFromLiveTodoist(appState);
-    }
-
-    if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
-      if (hasZaloOrWeb) {
-        const encActions = await encryptLocalObject(payload, currentPin);
-        await ghPutJson(
-          runtimeCfg.ghRepo,
-          `inbox/actions_${Date.now()}.json`,
-          encActions,
-          `Mobile Zalo/Web ledger sync`,
-          runtimeCfg.ghToken
-        );
-      }
-      appState.generated_at_iso = new Date().toISOString();
-      const newStateEnvelope = await encryptLocalObject(appState, currentPin);
-      await ghPutJson(
-        runtimeCfg.ghRepo,
-        "web/data/encrypted_state.json",
-        newStateEnvelope,
-        `Sync state (${appState.generated_at_label})`,
-        runtimeCfg.ghToken
-      );
-      if (runtimeCfg.pwaRepo) {
-        ghPutJson(
-          runtimeCfg.pwaRepo,
-          "data/encrypted_state.json",
-          newStateEnvelope,
-          `Sync ciphertext (${appState.generated_at_label})`,
-          runtimeCfg.ghToken
-        ).catch(() => {});
-      }
-      syncedChannels.push("GitHub");
-    }
-
-    decisions = { mitIds: new Set(), taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
-    renderDashboard();
-    showToast(`✓ Đã đồng bộ tức thì lên ${syncedChannels.join(" + ")}!`);
+    await tdFetch("/tasks", "POST", {
+      content: title,
+      project_id: PROJECT_OPS,
+      priority: priMap[priEl.value] || 3,
+      due_date: dueEl.value || appState.evening_brief.tomorrow
+    });
+    titleEl.value = "";
+    await refreshLiveTodoist();
+    showToast("✓ Đã tạo công việc mới trực tiếp trên Todoist!");
   } catch (err) {
-    showToast(`Lỗi: ${err.message}`, true);
+    showToast(`Lỗi tạo task: ${err.message}`, true);
+    setLiveStatus(false);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "🚀 Đồng bộ ngay";
+    isBusy = false;
   }
-}
+});
 
-document.getElementById("btn-push-actions").addEventListener("click", pushDecisions);
+document.getElementById("btn-toggle-pin").addEventListener("click", () => {
+  const inp = document.getElementById("pin-input");
+  inp.type = inp.type === "password" ? "text" : "password";
+});
 
 document.getElementById("unlock-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -813,9 +753,9 @@ document.getElementById("unlock-form").addEventListener("submit", async (e) => {
   const submitBtn = e.target.querySelector("button[type='submit']");
   errEl.classList.add("hidden");
   submitBtn.disabled = true;
-  submitBtn.textContent = "Đang giải mã & nối Todoist...";
+  submitBtn.textContent = "Đang kết nối Live Todoist...";
   try {
-    appState = await loadStateWithPin(pin);
+    await loadStateWithPin(pin);
     currentPin = pin;
     sessionStorage.setItem(SESSION_PIN_KEY, pin);
     if (remember) {
@@ -832,19 +772,20 @@ document.getElementById("unlock-form").addEventListener("submit", async (e) => {
     errEl.classList.remove("hidden");
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = "Mở bảng điều khiển";
+    submitBtn.textContent = "Kết nối Live ngay";
   }
 });
 
 document.getElementById("btn-refresh").addEventListener("click", async () => {
   if (!currentPin) return;
-  try {
-    appState = await loadStateWithPin(currentPin);
-    decisions = { mitIds: new Set(), taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
-    renderDashboard();
-    showToast("Đã tải dữ liệu Todoist thời gian thực!");
-  } catch (err) {
-    showToast("Không thể làm mới dữ liệu", true);
+  await refreshLiveTodoist();
+  showToast("✓ Đã đồng bộ Live với Todoist!");
+});
+
+// Auto-sync whenever user switches back to this browser/PWA tab!
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && currentPin && appState) {
+    refreshLiveTodoist();
   }
 });
 
@@ -852,11 +793,25 @@ document.getElementById("btn-settings").addEventListener("click", () => {
   document.getElementById("cfg-gh-repo").value = runtimeCfg.ghRepo || "";
   document.getElementById("cfg-gh-token").value = runtimeCfg.ghToken || "";
   document.getElementById("cfg-td-token").value = runtimeCfg.tdToken || "";
+  document.getElementById("conn-status-text").textContent =
+    runtimeCfg.tdToken ? "🟢 Đã kết nối trực tiếp Todoist API v1 + GitHub Private" : "🟡 Chưa có khóa Todoist API";
   document.getElementById("settings-modal").classList.remove("hidden");
 });
 
 document.getElementById("btn-close-settings").addEventListener("click", () => {
   document.getElementById("settings-modal").classList.add("hidden");
+});
+
+document.getElementById("btn-force-reload").addEventListener("click", async () => {
+  if ("caches" in window) {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+  }
+  if ("serviceWorker" in navigator) {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(regs.map((r) => r.unregister()));
+  }
+  location.href = location.pathname + "?live=" + Date.now();
 });
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
@@ -871,7 +826,8 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     localStorage.setItem(STORAGE_CFG_ENC, JSON.stringify(encCfg));
   }
   document.getElementById("settings-modal").classList.add("hidden");
-  showToast("Đã mã hóa & lưu cấu hình trên máy!");
+  await refreshLiveTodoist();
+  showToast("Đã lưu & kết nối Live!");
 });
 
 document.getElementById("btn-lock-now").addEventListener("click", () => {
@@ -886,9 +842,6 @@ document.getElementById("btn-lock-now").addEventListener("click", () => {
 });
 
 (async () => {
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js?v=4").catch(() => {});
-  }
   let autoPin = sessionStorage.getItem(SESSION_PIN_KEY);
   if (!autoPin) {
     const rem = localStorage.getItem(REMEMBER_PIN_KEY);
@@ -900,7 +853,7 @@ document.getElementById("btn-lock-now").addEventListener("click", () => {
   }
   if (autoPin) {
     try {
-      appState = await loadStateWithPin(autoPin);
+      await loadStateWithPin(autoPin);
       currentPin = autoPin;
       document.getElementById("lock-screen").classList.add("hidden");
       document.getElementById("app-shell").classList.remove("hidden");
