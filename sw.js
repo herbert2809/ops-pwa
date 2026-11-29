@@ -1,4 +1,4 @@
-const CACHE_NAME = "herbert-ops-v3";
+const CACHE_NAME = "herbert-ops-v4";
 
 self.addEventListener("install", () => {
   self.skipWaiting();
