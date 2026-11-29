@@ -1,12 +1,12 @@
-/* Ops Hub — Client-side AES-256-GCM Decryption + Mobile Decision Controller */
+/* Ops Hub — Zero-Setup 2-Way Encrypted GitHub Sync + Mobile Decision Controller */
 
-const STORAGE_CFG_ENC = "herbert_ops_cfg_v2";
+const STORAGE_CFG_ENC = "herbert_ops_cfg_v3";
 const REMEMBER_PIN_KEY = "herbert_ops_remember_pin_v2";
 const SESSION_PIN_KEY = "herbert_ops_session_pin_v2";
 
 let currentPin = "";
 let appState = null;
-let runtimeCfg = { ghRepo: "", ghToken: "", tdToken: "" };
+let runtimeCfg = { ghRepo: "", pwaRepo: "", ghToken: "", tdToken: "" };
 
 let decisions = {
   mitIds: new Set(),
@@ -22,10 +22,10 @@ function showToast(msg, isError = false) {
   el.style.background = isError ? "#7f1d1d" : "#065f46";
   el.style.borderColor = isError ? "#ef4444" : "#10b981";
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 3200);
+  setTimeout(() => el.classList.add("hidden"), 3800);
 }
 
-// --- WebCrypto PBKDF2 + AES-256-GCM helpers ---
+// --- UTF-8 safe Base64 & WebCrypto PBKDF2 + AES-256-GCM ---
 function b64ToBytes(b64) {
   const clean = String(b64 || "").replace(/\s+/g, "");
   const bin = atob(clean);
@@ -36,8 +36,19 @@ function b64ToBytes(b64) {
 
 function bytesToB64(bytes) {
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
   return btoa(bin);
+}
+
+function utf8ToB64(str) {
+  return bytesToB64(new TextEncoder().encode(str));
+}
+
+function b64ToUtf8(b64) {
+  return new TextDecoder().decode(b64ToBytes(b64));
 }
 
 async function deriveAesKey(pin, saltBytes, iterations = 600000) {
@@ -77,65 +88,80 @@ async function encryptLocalObject(obj, pin) {
   };
 }
 
-// Read #pair=... WITHOUT wiping hash until unlock succeeds
-function peekPairingHash() {
-  if (!location.hash.startsWith("#pair=")) return null;
-  try {
-    const raw = decodeURIComponent(location.hash.slice(6));
-    return JSON.parse(atob(raw));
-  } catch (_) {
-    return null;
+// --- GitHub Contents API helper (UTF-8 safe, zero cache) ---
+async function ghGetJson(repo, path, token) {
+  const res = await fetch(`https://api.github.com/repos/${repo}/contents/${path}?t=${Date.now()}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json"
+    },
+    cache: "no-store"
+  });
+  if (!res.ok) return null;
+  const meta = await res.json();
+  return { sha: meta.sha, data: JSON.parse(b64ToUtf8(meta.content)) };
+}
+
+async function ghPutJson(repo, path, obj, message, token) {
+  const checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}?t=${Date.now()}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json"
+    },
+    cache: "no-store"
+  });
+  let sha = undefined;
+  if (checkRes.ok) {
+    const meta = await checkRes.json();
+    sha = meta.sha;
   }
+  const body = {
+    message,
+    content: utf8ToB64(JSON.stringify(obj, null, 2))
+  };
+  if (sha) body.sha = sha;
+
+  const putRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!putRes.ok) {
+    const errTxt = await putRes.text().catch(() => "");
+    throw new Error(`GitHub (${putRes.status}): ${errTxt.slice(0, 90)}`);
+  }
+  return await putRes.json();
 }
 
 async function loadStateWithPin(pin) {
-  const pairData = peekPairingHash();
+  // 1. Load any locally saved overrides
   const saved = localStorage.getItem(STORAGE_CFG_ENC);
-
-  if (saved && !pairData) {
+  if (saved) {
     try {
-      runtimeCfg = await decryptEnvelope(JSON.parse(saved), pin);
-    } catch (_) {
-      // Continue; static encrypted_state.json will still validate the PIN
-    }
-  } else if (pairData) {
-    runtimeCfg = {
-      ghRepo: pairData.ghRepo || runtimeCfg.ghRepo,
-      ghToken: pairData.ghToken || runtimeCfg.ghToken,
-      tdToken: pairData.tdToken || runtimeCfg.tdToken
-    };
+      const localCfg = await decryptEnvelope(JSON.parse(saved), pin);
+      runtimeCfg = { ...runtimeCfg, ...localCfg };
+    } catch (_) {}
   }
 
   let envelope = null;
-  let fetchErr = "";
 
-  // 1. Try GitHub Private Repo API first if paired
+  // 2. Prefer real-time fetch from Private GitHub Repo if we already know ghToken (0s CDN lag!)
   if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
     try {
-      const apiUrl = `https://api.github.com/repos/${runtimeCfg.ghRepo}/contents/web/data/encrypted_state.json`;
-      const res = await fetch(apiUrl, {
-        headers: {
-          Authorization: `Bearer ${runtimeCfg.ghToken}`,
-          Accept: "application/vnd.github+json"
-        },
-        cache: "no-store"
-      });
-      if (res.ok) {
-        const meta = await res.json();
-        envelope = JSON.parse(atob(String(meta.content || "").replace(/\s+/g, "")));
-      }
-    } catch (e) {
-      fetchErr = e.message;
-    }
+      const remote = await ghGetJson(runtimeCfg.ghRepo, "web/data/encrypted_state.json", runtimeCfg.ghToken);
+      if (remote && remote.data) envelope = remote.data;
+    } catch (_) {}
   }
 
-  // 2. Always available fallback: ./data/encrypted_state.json (works on every browser & iOS/Android Home Screen PWA!)
+  // 3. Fallback to static ./data/encrypted_state.json (contains embedded encrypted sync_bridge!)
   if (!envelope) {
     const res = await fetch(`./data/encrypted_state.json?t=${Date.now()}`, { cache: "no-store" });
     if (!res.ok) {
-      const e = new Error(`Gói dữ liệu đang cập nhật trên GitHub Pages (HTTP ${res.status}). Chờ 15 giây rồi bấm lại.`);
-      e.isNetwork = true;
-      throw e;
+      throw new Error(`Gói dữ liệu đang cập nhật (HTTP ${res.status}). Chờ 10 giây rồi bấm lại.`);
     }
     envelope = await res.json();
   }
@@ -144,16 +170,32 @@ async function loadStateWithPin(pin) {
   try {
     state = await decryptEnvelope(envelope, pin);
   } catch (_) {
-    const e = new Error("Mã mở khóa không đúng. Bấm biểu tượng 👁 để kiểm tra ký tự vừa nhập.");
-    e.isAuth = true;
-    throw e;
+    throw new Error("Mã mở khóa không đúng. Bấm biểu tượng 👁 để kiểm tra ký tự vừa nhập.");
   }
 
-  // Persist pairing config only AFTER PIN is verified, then clear #pair from URL
-  if (pairData) {
+  // 4. Auto-extract embedded sync_bridge from decrypted state so sync works out-of-the-box on every device!
+  if (state.sync_bridge) {
+    runtimeCfg = {
+      ghRepo: runtimeCfg.ghRepo || state.sync_bridge.ghRepo || "",
+      pwaRepo: runtimeCfg.pwaRepo || state.sync_bridge.pwaRepo || "",
+      ghToken: runtimeCfg.ghToken || state.sync_bridge.ghToken || "",
+      tdToken: runtimeCfg.tdToken || state.sync_bridge.tdToken || ""
+    };
     const encCfg = await encryptLocalObject(runtimeCfg, pin);
     localStorage.setItem(STORAGE_CFG_ENC, JSON.stringify(encCfg));
-    history.replaceState(null, "", location.pathname + location.search);
+
+    // If we loaded from static CDN on first visit, immediately check Private Repo for any newer version
+    if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
+      try {
+        const fresher = await ghGetJson(runtimeCfg.ghRepo, "web/data/encrypted_state.json", runtimeCfg.ghToken);
+        if (fresher && fresher.data) {
+          const fresherState = await decryptEnvelope(fresher.data, pin);
+          if ((fresherState.generated_at_iso || "") > (state.generated_at_iso || "")) {
+            state = fresherState;
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   return state;
@@ -170,6 +212,15 @@ function fmtShortDate(iso) {
   if (!iso) return "Không hạn";
   const parts = iso.slice(0, 10).split("-");
   return `${Number(parts[2])}/${Number(parts[1])}`;
+}
+
+function nowLabelVN() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  const mo = String(now.getMonth() + 1).padStart(2, "0");
+  return `${hh}:${mm} · ${dd}/${mo}/${now.getFullYear()} (từ Điện thoại)`;
 }
 
 function countDecisions() {
@@ -228,6 +279,10 @@ function renderDashboard() {
   const plus2 = addDaysIso(baseTomorrow, 1);
   const plus3 = addDaysIso(baseTomorrow, 2);
 
+  if (candidates.length === 0) {
+    mitContainer.innerHTML = `<div class="task-card"><p class="helper-note">Tuyệt vời! Danh sách việc dồn hạn hôm nay/ngày mai đã được dọn gọn.</p></div>`;
+  }
+
   candidates.forEach((task) => {
     const isMit = decisions.mitIds.has(task.id);
     const mv = decisions.taskMoves[task.id];
@@ -238,7 +293,7 @@ function renderDashboard() {
     if (mv) {
       if (mv.action === "done") decisionBadge = `<span class="pill decision">✓ Sẽ đóng hoàn thành</span>`;
       else if (mv.action === "waiting") decisionBadge = `<span class="pill decision">⏳ Chuyển @waiting</span>`;
-      else if (mv.date) decisionBadge = `<span class="pill decision">→ Dời ${fmtShortDate(mv.date)} (${mv.priority || task.priority})</span>`;
+      else if (mv.date) decisionBadge = `<span class="pill decision">→ Hạn ${fmtShortDate(mv.date)} (${(mv.priority || task.priority).toUpperCase()})</span>`;
       else if (mv.priority) decisionBadge = `<span class="pill decision">Ưu tiên → ${mv.priority.toUpperCase()}</span>`;
     }
 
@@ -289,8 +344,8 @@ function renderDashboard() {
           ${mv ? `<span class="pill decision">${mv.action === "done" ? "✓ Đã xong" : "→ Lên lịch " + fmtShortDate(mv.date)}</span>` : ""}
         </div>
         <div class="chip-actions">
-          <button class="chip" data-act="move-date" data-id="${it.todoist_id}" data-date="${plus2}">Lên lịch ${fmtShortDate(plus2)}</button>
-          <button class="chip" data-act="done" data-id="${it.todoist_id}">✓ Làm xong (&lt;2p)</button>
+          <button class="chip ${mv && mv.date === plus2 ? "active-move" : ""}" data-act="move-date" data-id="${it.todoist_id}" data-date="${plus2}">Lên lịch ${fmtShortDate(plus2)}</button>
+          <button class="chip ${mv && mv.action === "done" ? "active-done" : ""}" data-act="done" data-id="${it.todoist_id}">✓ Làm xong (&lt;2p)</button>
         </div>
       `;
       inboxList.appendChild(div);
@@ -318,8 +373,8 @@ function renderDashboard() {
           ${mv ? `<span class="pill decision">→ ${mv.action}</span>` : ""}
         </div>
         <div class="chip-actions">
-          <button class="chip" data-act="waiting" data-id="${st.todoist_id}">Giao Học vụ (@waiting &amp; hạ P2)</button>
-          <button class="chip" data-act="done" data-id="${st.todoist_id}">✓ Đóng dứt điểm</button>
+          <button class="chip ${mv && mv.action === "waiting" ? "active-move" : ""}" data-act="waiting" data-id="${st.todoist_id}">Giao Học vụ (@waiting &amp; hạ P2)</button>
+          <button class="chip ${mv && mv.action === "done" ? "active-done" : ""}" data-act="done" data-id="${st.todoist_id}">✓ Đóng dứt điểm</button>
         </div>
       `;
       staleList.appendChild(div);
@@ -497,6 +552,72 @@ document.getElementById("btn-reset-actions").addEventListener("click", () => {
   renderDashboard();
 });
 
+// Apply user decisions directly onto appState so UI + remote encrypted state immediately reflect changes!
+function applyDecisionsToAppState() {
+  const eb = appState.evening_brief;
+  const tomorrow = eb.tomorrow;
+
+  // 1. Update candidates & p1 list
+  const nextCandidates = [];
+  let movedLaterCount = 0;
+  (eb.candidates_for_tomorrow_mit || []).forEach((t) => {
+    const mv = decisions.taskMoves[t.id];
+    if (!mv) {
+      nextCandidates.push(t);
+      return;
+    }
+    if (mv.action === "done" || mv.action === "waiting") {
+      movedLaterCount++;
+      return;
+    }
+    const updated = {
+      ...t,
+      priority: mv.priority || t.priority,
+      due: mv.date || t.due
+    };
+    if (updated.due && updated.due > tomorrow) {
+      movedLaterCount++;
+    } else {
+      nextCandidates.push(updated);
+    }
+  });
+
+  // Add newly created tasks due <= tomorrow
+  decisions.newTasks.forEach((nt, idx) => {
+    if (!nt.due_date || nt.due_date <= tomorrow) {
+      nextCandidates.unshift({
+        id: `new_${Date.now()}_${idx}`,
+        title: nt.title,
+        priority: nt.priority,
+        due: nt.due_date
+      });
+    }
+  });
+
+  eb.candidates_for_tomorrow_mit = nextCandidates;
+  eb.p1_work_tasks = nextCandidates.filter((t) => t.priority === "p1");
+  eb.guardrail_alerts.p1_count = eb.p1_work_tasks.length;
+  eb.guardrail_alerts.due_through_tomorrow_count = Math.max(
+    nextCandidates.length,
+    (eb.guardrail_alerts.due_through_tomorrow_count || 0) - movedLaterCount
+  );
+
+  // 2. Inbox & Stale updates
+  eb.inbox_items = (eb.inbox_items || []).filter((it) => !decisions.taskMoves[it.todoist_id]);
+  eb.stale_or_rescheduled_tasks = (eb.stale_or_rescheduled_tasks || []).filter(
+    (st) => !decisions.taskMoves[st.todoist_id]
+  );
+
+  // 3. Zalo confirm resolved
+  eb.zalo_confirm_pending = (eb.zalo_confirm_pending || []).filter((zc) => !decisions.zaloResolved[zc.id]);
+
+  // 4. Web AVS ledger synced
+  eb.web_sync_pending = (eb.web_sync_pending || []).filter((wl) => !decisions.webSyncedIds.has(wl.id));
+
+  appState.generated_at_iso = new Date().toISOString();
+  appState.generated_at_label = nowLabelVN();
+}
+
 async function pushDecisions() {
   const btn = document.getElementById("btn-push-actions");
   btn.disabled = true;
@@ -513,9 +634,11 @@ async function pushDecisions() {
 
   let syncedChannels = [];
   try {
+    // 1. Optional direct Todoist REST v2 execution
     if (runtimeCfg.tdToken) {
       const priMap = { p1: 4, p2: 3, p3: 2, p4: 1 };
       for (const [tid, mv] of Object.entries(decisions.taskMoves)) {
+        if (String(tid).startsWith("new_")) continue;
         if (mv.action === "done") {
           await fetch(`https://api.todoist.com/rest/v2/tasks/${tid}/close`, {
             method: "POST",
@@ -549,52 +672,50 @@ async function pushDecisions() {
           })
         });
       }
-      syncedChannels.push("Todoist trực tiếp");
+      syncedChannels.push("Todoist");
     }
 
-    if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
-      const encActions = await encryptLocalObject(payload, currentPin);
-      const path = "inbox/mobile_actions_encrypted.json";
-      const apiUrl = `https://api.github.com/repos/${runtimeCfg.ghRepo}/contents/${path}`;
-      let sha = undefined;
-      const getRes = await fetch(apiUrl, {
-        headers: {
-          Authorization: `Bearer ${runtimeCfg.ghToken}`,
-          Accept: "application/vnd.github+json"
-        }
-      });
-      if (getRes.ok) {
-        const meta = await getRes.json();
-        sha = meta.sha;
-      }
-      const putBody = {
-        message: `Mobile Ops remote action (${new Date().toISOString().slice(0, 16)})`,
-        content: btoa(JSON.stringify(encActions, null, 2))
-      };
-      if (sha) putBody.sha = sha;
-      const putRes = await fetch(apiUrl, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${runtimeCfg.ghToken}`,
-          Accept: "application/vnd.github+json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(putBody)
-      });
-      if (!putRes.ok) throw new Error(`GitHub API lỗi ${putRes.status}`);
-      syncedChannels.push("GitHub Private Queue");
+    // 2. Push encrypted action batch + updated encrypted_state.json to GitHub Private Repo!
+    if (!runtimeCfg.ghRepo || !runtimeCfg.ghToken) {
+      throw new Error("Đang tải cấu hình cầu nối mới — hãy bấm nút ↻ Làm mới ở góc phải trên rồi thử lại!");
     }
 
-    if (syncedChannels.length === 0) {
-      await navigator.clipboard.writeText(`Áp dụng quyết định Ops: ${JSON.stringify(payload)}`);
-      showToast("Đã chép lệnh! Dán vào chat Gemini hoặc mở ⚙ gắn GitHub/Todoist.");
-    } else {
-      showToast(`Đồng bộ thành công qua ${syncedChannels.join(" + ")}!`);
-      decisions = { mitIds: decisions.mitIds, taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
-      renderDashboard();
+    const encActions = await encryptLocalObject(payload, currentPin);
+    const batchPath = `inbox/actions_${Date.now()}.json`;
+    await ghPutJson(
+      runtimeCfg.ghRepo,
+      batchPath,
+      encActions,
+      `Mobile Ops action (${new Date().toISOString().slice(0, 16)})`,
+      runtimeCfg.ghToken
+    );
+
+    // Update dashboard state immediately and persist encrypted snapshot to GitHub
+    applyDecisionsToAppState();
+    const newStateEnvelope = await encryptLocalObject(appState, currentPin);
+    await ghPutJson(
+      runtimeCfg.ghRepo,
+      "web/data/encrypted_state.json",
+      newStateEnvelope,
+      `Update Ops state from Mobile (${appState.generated_at_label})`,
+      runtimeCfg.ghToken
+    );
+    if (runtimeCfg.pwaRepo) {
+      ghPutJson(
+        runtimeCfg.pwaRepo,
+        "data/encrypted_state.json",
+        newStateEnvelope,
+        `Sync ciphertext (${appState.generated_at_label})`,
+        runtimeCfg.ghToken
+      ).catch(() => {});
     }
+
+    syncedChannels.push("GitHub Bảo mật");
+    decisions = { mitIds: decisions.mitIds, taskMoves: {}, zaloResolved: {}, webSyncedIds: new Set(), newTasks: [] };
+    renderDashboard();
+    showToast(`✓ Đã lưu & đồng bộ thành công (${syncedChannels.join(" + ")})!`);
   } catch (err) {
-    showToast(`Lỗi đồng bộ: ${err.message}`, true);
+    showToast(`Lỗi: ${err.message}`, true);
   } finally {
     btn.disabled = false;
     btn.textContent = "🚀 Đồng bộ ngay";
@@ -617,7 +738,7 @@ document.getElementById("unlock-form").addEventListener("submit", async (e) => {
     currentPin = pin;
     sessionStorage.setItem(SESSION_PIN_KEY, pin);
     if (remember) {
-      localStorage.setItem(REMEMBER_PIN_KEY, btoa(encodeURIComponent(pin)));
+      localStorage.setItem(REMEMBER_PIN_KEY, utf8ToB64(pin));
     } else {
       localStorage.removeItem(REMEMBER_PIN_KEY);
     }
@@ -658,6 +779,7 @@ document.getElementById("btn-close-settings").addEventListener("click", () => {
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   runtimeCfg = {
+    ...runtimeCfg,
     ghRepo: document.getElementById("cfg-gh-repo").value.trim(),
     ghToken: document.getElementById("cfg-gh-token").value.trim(),
     tdToken: document.getElementById("cfg-td-token").value.trim()
@@ -683,14 +805,14 @@ document.getElementById("btn-lock-now").addEventListener("click", () => {
 
 (async () => {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js?v=2").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=3").catch(() => {});
   }
   let autoPin = sessionStorage.getItem(SESSION_PIN_KEY);
   if (!autoPin) {
     const rem = localStorage.getItem(REMEMBER_PIN_KEY);
     if (rem) {
       try {
-        autoPin = decodeURIComponent(atob(rem));
+        autoPin = b64ToUtf8(rem);
       } catch (_) {}
     }
   }
