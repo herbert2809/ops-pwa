@@ -1,4 +1,4 @@
-/* Ops Hub v5 — 100% Instant Live Two-Way Todoist API v1 + GitHub Private Sync (Zero Copy-Command) */
+/* Ops Hub v6 — Unified Two-Way Todoist API v1 + Google Sheet Feedback + Anti-Reopen Tombstone Shield */
 
 const STORAGE_CFG_ENC = "herbert_ops_cfg_v5";
 const REMEMBER_PIN_KEY = "herbert_ops_remember_pin_v2";
@@ -8,6 +8,7 @@ const PROJECT_INBOX = "6CrfQMjGHFQ46w5R";
 const PROJECT_PERSONAL = "6h3qJ39hC34WVHCJ";
 const PROJECT_GROWTH = "6h29M2j3J3X68m23";
 const PROJECT_OPS = "6h3qHmp37GwG4GJm";
+const DEFAULT_SHEET_URL = "https://docs.google.com/spreadsheets/d/1G9GnpkhBNmWUa71IzZ71YeOD3uARgjiTlfjp9kkDMus/edit";
 
 const HABIT_KEYWORDS = [
   "wake up", "quét nhà", "lau nhà", "đọc 1 trang", "áo trắng", "áo xanh",
@@ -16,10 +17,10 @@ const HABIT_KEYWORDS = [
 
 let currentPin = "";
 let appState = null;
-let runtimeCfg = { ghRepo: "", pwaRepo: "", ghToken: "", tdToken: "" };
+let runtimeCfg = { ghRepo: "", pwaRepo: "", ghToken: "", tdToken: "", sheetUrl: DEFAULT_SHEET_URL };
 let isBusy = false;
+let filterHoaOnly = true;
 
-// Immediately purge any legacy v1..v4 Service Worker caches so stale copy-command code never runs again!
 (async function purgeLegacyCaches() {
   try {
     if ("caches" in window) {
@@ -40,7 +41,7 @@ function setLiveStatus(syncing, text) {
     badge.className = syncing ? "live-badge syncing" : "live-badge";
     badge.innerHTML = syncing
       ? `<span class="live-dot" style="background:#38bdf8;box-shadow:0 0 8px #38bdf8"></span> ĐANG ĐỒNG BỘ...`
-      : `<span class="live-dot"></span> LIVE TODOIST`;
+      : `<span class="live-dot"></span> LIVE 2 CHIỀU`;
   }
   if (ts && text) ts.textContent = text;
 }
@@ -135,6 +136,7 @@ function addDaysIso(isoDate, days) {
 function fmtShortDate(iso) {
   if (!iso) return "Không hạn";
   const parts = iso.slice(0, 10).split("-");
+  if (parts.length < 3) return iso;
   return `${Number(parts[2])}/${Number(parts[1])}`;
 }
 
@@ -279,6 +281,7 @@ async function refreshLiveTodoist() {
     appState.evening_brief.inbox_items = inboxItems;
     appState.evening_brief.stale_or_rescheduled_tasks = stales.slice(0, 8);
     appState.evening_brief.guardrail_alerts = {
+      ...appState.evening_brief.guardrail_alerts,
       p1_overload: p1Work.length > 3,
       p1_count: p1Work.length,
       due_pileup_overload: dueUrgent.length > 5,
@@ -302,7 +305,7 @@ async function saveEncryptedStateBackground(actionLog = null) {
         runtimeCfg.ghRepo,
         `inbox/actions_${Date.now()}.json`,
         encAct,
-        "Live mobile Zalo/Web update",
+        "Live mobile 2-way update",
         runtimeCfg.ghToken
       );
     }
@@ -346,7 +349,8 @@ async function loadStateWithPin(pin) {
       ghRepo: state.sync_bridge.ghRepo || runtimeCfg.ghRepo || "",
       pwaRepo: state.sync_bridge.pwaRepo || runtimeCfg.pwaRepo || "",
       ghToken: state.sync_bridge.ghToken || runtimeCfg.ghToken || "",
-      tdToken: state.sync_bridge.tdToken || runtimeCfg.tdToken || ""
+      tdToken: state.sync_bridge.tdToken || runtimeCfg.tdToken || "",
+      sheetUrl: state.sync_bridge.sheetUrl || state.sheet_url || DEFAULT_SHEET_URL
     };
     if (runtimeCfg.ghRepo && runtimeCfg.ghToken) {
       try {
@@ -367,6 +371,12 @@ async function loadStateWithPin(pin) {
   }
 
   appState = state;
+  const sUrl = runtimeCfg.sheetUrl || DEFAULT_SHEET_URL;
+  const btnTopSheet = document.getElementById("btn-open-sheet");
+  const btnBanSheet = document.getElementById("btn-sheet-banner");
+  if (btnTopSheet) btnTopSheet.href = sUrl;
+  if (btnBanSheet) btnBanSheet.href = sUrl;
+
   await refreshLiveTodoist();
   return appState;
 }
@@ -400,8 +410,11 @@ function renderTaskCard(task, tomorrow, plus1, plus2) {
       <button class="chip" data-live="waiting" data-id="${task.id}">
         @waiting
       </button>
-      <button class="chip" data-live="done" data-id="${task.id}">
+      <button class="chip chip-done" data-live="done" data-id="${task.id}" data-title="${escapeAttr(task.title)}">
         ✓ Hoàn thành
+      </button>
+      <button class="chip chip-mute" data-live="mute" data-id="${task.id}" data-title="${escapeAttr(task.title)}">
+        🚫 Bỏ qua · Chặn lặp
       </button>
     </div>
   `;
@@ -426,9 +439,15 @@ function renderDashboard() {
   document.getElementById("badge-zalo").textContent = String(zaloCount);
   document.getElementById("pill-zalo").className = "metric-pill " + (zaloCount > 0 ? "warn" : "ok");
 
+  const allOpenFb = eb.open_feedback || [];
+  const hoaFbCount = allOpenFb.filter((f) => f.owner_area === "HÒA").length;
+  document.getElementById("val-feedback").textContent = `${hoaFbCount} / ${allOpenFb.length}`;
+  document.getElementById("badge-fb").textContent = String(filterHoaOnly ? hoaFbCount : allOpenFb.length);
+  document.getElementById("pill-feedback").className = "metric-pill " + (hoaFbCount > 0 ? "warn" : "ok");
+
   const inboxCount = (eb.inbox_items || []).length;
-  document.getElementById("val-inbox").textContent = String(inboxCount);
-  document.getElementById("pill-inbox").className = "metric-pill " + (inboxCount > 0 ? "warn" : "ok");
+  const valInboxEl = document.getElementById("val-inbox");
+  if (valInboxEl) valInboxEl.textContent = String(inboxCount);
 
   const webCount = (eb.web_sync_pending || []).length;
   document.getElementById("badge-web").textContent = String(webCount);
@@ -453,7 +472,7 @@ function renderDashboard() {
   document.getElementById("count-upcoming").textContent = `${upcoming.length} việc`;
   const upContainer = document.getElementById("upcoming-list");
   upContainer.innerHTML = "";
-  upcoming.slice(0, 18).forEach((t) => upContainer.appendChild(renderTaskCard(t, tomorrow, plus1, plus2)));
+  upcoming.slice(0, 22).forEach((t) => upContainer.appendChild(renderTaskCard(t, tomorrow, plus1, plus2)));
 
   // Inbox block
   const inboxSec = document.getElementById("inbox-section");
@@ -470,7 +489,8 @@ function renderDashboard() {
         <div class="chip-actions">
           <button class="chip" data-live="move" data-id="${it.todoist_id}" data-date="${tomorrow}">Lên lịch ${fmtShortDate(tomorrow)}</button>
           <button class="chip" data-live="move" data-id="${it.todoist_id}" data-date="${plus1}">Lên lịch ${fmtShortDate(plus1)}</button>
-          <button class="chip" data-live="done" data-id="${it.todoist_id}">✓ Hoàn thành</button>
+          <button class="chip chip-done" data-live="done" data-id="${it.todoist_id}" data-title="${escapeAttr(it.title)}">✓ Hoàn thành</button>
+          <button class="chip chip-mute" data-live="mute" data-id="${it.todoist_id}" data-title="${escapeAttr(it.title)}">🚫 Bỏ qua</button>
         </div>
       `;
       inboxList.appendChild(div);
@@ -497,7 +517,8 @@ function renderDashboard() {
         </div>
         <div class="chip-actions">
           <button class="chip" data-live="waiting" data-id="${st.todoist_id}">Giao Học vụ (@waiting &amp; hạ P2)</button>
-          <button class="chip" data-live="done" data-id="${st.todoist_id}">✓ Đóng hoàn thành</button>
+          <button class="chip chip-done" data-live="done" data-id="${st.todoist_id}" data-title="${escapeAttr(st.title)}">✓ Đóng hoàn thành</button>
+          <button class="chip chip-mute" data-live="mute" data-id="${st.todoist_id}" data-title="${escapeAttr(st.title)}">🚫 Chặn mở lại</button>
         </div>
       `;
       staleList.appendChild(div);
@@ -522,8 +543,8 @@ function renderDashboard() {
         <p class="card-title" style="margin-bottom:10px">${escapeHtml(zc.content)}</p>
         <div class="chip-actions">
           <button class="chip active-mit" data-zalo-live="create_task" data-zid="${zc.id}" data-text="${escapeAttr(zc.content)}">+ Tạo Task Todoist Live</button>
-          <button class="chip" data-zalo-live="done" data-zid="${zc.id}">✓ Đã xử lý</button>
-          <button class="chip" data-zalo-live="skip" data-zid="${zc.id}">Ẩn</button>
+          <button class="chip chip-done" data-zalo-live="done" data-zid="${zc.id}">✓ Đã xử lý</button>
+          <button class="chip chip-mute" data-zalo-live="skip" data-zid="${zc.id}">🚫 Bỏ qua · Chặn hỏi lại</button>
         </div>
       `;
       zaloList.appendChild(div);
@@ -547,12 +568,65 @@ function renderDashboard() {
         </div>
         <p class="card-title" style="margin-bottom:10px">${escapeHtml(wl.summary)}</p>
         <div class="chip-actions">
-          <button class="chip" data-web-live="${wl.id}">✓ Xác nhận đã lên Web AVS</button>
+          <button class="chip chip-done" data-web-live="${wl.id}">✓ Xác nhận đã lên Web AVS</button>
         </div>
       `;
       webList.appendChild(div);
     });
   }
+
+  // Tab 4: Google Sheet Feedback Tracker & Anti-Reopen Tombstones
+  const fbList = document.getElementById("feedback-list");
+  const visibleFb = filterHoaOnly ? allOpenFb.filter((f) => f.owner_area === "HÒA") : allOpenFb;
+  document.getElementById("count-feedback").textContent = `${visibleFb.length} mục`;
+  fbList.innerHTML = "";
+  if (visibleFb.length === 0) {
+    fbList.innerHTML = `<div class="task-card"><p class="helper-note">${filterHoaOnly ? "Không còn Feedback mở nào thuộc 25 trường khu Hòa!" : "Tất cả Feedback trên Sheet đã hoàn thành!"}</p></div>`;
+  } else {
+    visibleFb.forEach((fb) => {
+      const div = document.createElement("div");
+      div.className = "task-card";
+      const priCls = fb.priority === "Cao" ? "p1" : fb.priority === "TB" ? "p2" : "p3";
+      div.innerHTML = `
+        <div class="badges-row">
+          <span class="pill">${escapeHtml(fb.fb_id)}</span>
+          <span class="pill school">${escapeHtml(fb.owner_area)} · ${escapeHtml(fb.school_name)}</span>
+          <span class="pill ${priCls}">${escapeHtml(fb.priority)}</span>
+          ${fb.received_date ? `<span class="pill">${fmtShortDate(fb.received_date)}</span>` : ""}
+        </div>
+        <p class="card-title" style="margin-bottom:6px">${escapeHtml(fb.content)}</p>
+        ${fb.action_required ? `<p class="helper-note" style="margin-bottom:8px">→ ${escapeHtml(fb.action_required)}</p>` : ""}
+        <div class="chip-actions">
+          <button class="chip chip-done" data-fb-live="Hoàn thành" data-fbid="${escapeAttr(fb.fb_id)}" data-tid="${escapeAttr(fb.todoist_id || "")}">
+            ✓ Hoàn thành (Đóng Sheet &amp; Todoist)
+          </button>
+          <button class="chip chip-mute" data-fb-live="Huỷ" data-fbid="${escapeAttr(fb.fb_id)}" data-tid="${escapeAttr(fb.todoist_id || "")}">
+            🚫 Không cần · Huỷ
+          </button>
+        </div>
+      `;
+      fbList.appendChild(div);
+    });
+  }
+
+  const tombs = eb.recent_tombstones || [];
+  document.getElementById("count-tombstones").textContent = `${tombs.length} chủ đề`;
+  const tombList = document.getElementById("tombstone-list");
+  tombList.innerHTML = "";
+  tombs.slice(0, 20).forEach((tb) => {
+    const isPerm = ["MUTED_PWA", "MUTED_SHEET", "DELETED_TODOIST"].includes(tb.reason);
+    const div = document.createElement("div");
+    div.className = "task-card actioned";
+    div.innerHTML = `
+      <div class="badges-row">
+        <span class="pill ${isPerm ? "p1" : "p3"}">${isPerm ? "🚫 CHẶN VĨNH VIỄN" : "🛡️ ĐÃ ĐÓNG (KHÓA 30 NGÀY)"}</span>
+        ${tb.owner_area ? `<span class="pill">${escapeHtml(tb.owner_area)}</span>` : ""}
+        <span class="pill">${escapeHtml((tb.closed_at_iso || "").slice(0, 16).replace("T", " "))}</span>
+      </div>
+      <p class="card-title">${escapeHtml(tb.title)}</p>
+    `;
+    tombList.appendChild(div);
+  });
 }
 
 function escapeHtml(s) {
@@ -577,13 +651,21 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (e.target.id === "btn-filter-hoa") {
+    filterHoaOnly = !filterHoaOnly;
+    e.target.textContent = filterHoaOnly ? "Đang lọc: Khu Hòa" : "Đang lọc: Tất cả khu";
+    renderDashboard();
+    return;
+  }
+
   const chip = e.target.closest(".chip");
   if (!chip || isBusy) return;
 
-  // 1. Live Todoist Task Actions
+  // 1. Live Todoist Task Actions (including Mute/Tombstone!)
   if (chip.dataset.live) {
     const act = chip.dataset.live;
     const id = chip.dataset.id;
+    const ttl = chip.dataset.title || "";
     isBusy = true;
     chip.disabled = true;
     setLiveStatus(true);
@@ -617,7 +699,24 @@ document.addEventListener("click", async (e) => {
         showToast("Đã gắn @waiting trên Todoist!");
       } else if (act === "done") {
         await tdFetch(`/tasks/${id}/close`, "POST");
-        showToast("✓ Đã hoàn thành trên Todoist!");
+        appState.evening_brief.recent_tombstones = [
+          { todoist_id: id, title: ttl, reason: "DONE_TODOIST", closed_at_iso: new Date(Date.now() + 7 * 3600000).toISOString() },
+          ...(appState.evening_brief.recent_tombstones || [])
+        ];
+        showToast("✓ Đã hoàn thành & đưa vào khóa chống lặp 30 ngày!");
+      } else if (act === "mute") {
+        await tdFetch(`/tasks/${id}/close`, "POST");
+        appState.evening_brief.recent_tombstones = [
+          { todoist_id: id, title: ttl, reason: "MUTED_PWA", closed_at_iso: new Date(Date.now() + 7 * 3600000).toISOString() },
+          ...(appState.evening_brief.recent_tombstones || [])
+        ];
+        saveEncryptedStateBackground({
+          submitted_at: new Date().toISOString(),
+          muted_tasks: [{ id, title: ttl }],
+          zalo_resolved: {},
+          web_synced_ids: []
+        });
+        showToast("🚫 Đã đóng & CHẶN VĨNH VIỄN không mở lại ở các phiên quét sau!");
       }
       await refreshLiveTodoist();
     } catch (err) {
@@ -657,7 +756,7 @@ document.addEventListener("click", async (e) => {
         zalo_resolved: { [zid]: { action: act } },
         web_synced_ids: []
       });
-      showToast(act === "create_task" ? "✓ Đã tạo Task trên Todoist & đóng mục [?]!" : "✓ Đã xử lý mục [?]!");
+      showToast(act === "create_task" ? "✓ Đã tạo Task trên Todoist & đóng mục [?]!" : "✓ Đã xử lý & chặn hỏi lại mục [?]!");
     } catch (err) {
       showToast(`Lỗi: ${err.message}`, true);
     } finally {
@@ -680,6 +779,38 @@ document.addEventListener("click", async (e) => {
       web_synced_ids: [wid]
     });
     showToast("✓ Đã ghi nhận đồng bộ Web AVS!");
+    return;
+  }
+
+  // 4. Live Google Sheet Feedback Actions
+  if (chip.dataset.fbLive) {
+    const fbid = chip.dataset.fbid;
+    const newStatus = chip.dataset.fbLive;
+    const tid = chip.dataset.tid;
+    isBusy = true;
+    setLiveStatus(true);
+    try {
+      if (tid) {
+        await tdFetch(`/tasks/${tid}/close`, "POST").catch(() => {});
+      }
+      appState.evening_brief.open_feedback = (appState.evening_brief.open_feedback || []).filter(
+        (f) => f.fb_id !== fbid
+      );
+      renderDashboard();
+      await refreshLiveTodoist();
+      saveEncryptedStateBackground({
+        submitted_at: new Date().toISOString(),
+        feedback_resolved: { [fbid]: { status: newStatus, todoist_id: tid } },
+        zalo_resolved: {},
+        web_synced_ids: []
+      });
+      showToast(`✓ Đã chuyển ${fbid} sang "${newStatus}" (đồng bộ 2 chiều Sheet & Todoist)!`);
+    } catch (err) {
+      showToast(`Lỗi: ${err.message}`, true);
+    } finally {
+      isBusy = false;
+      setLiveStatus(false);
+    }
   }
 });
 
@@ -727,7 +858,8 @@ document.getElementById("quick-add-form").addEventListener("submit", async (e) =
       content: title,
       project_id: PROJECT_OPS,
       priority: priMap[priEl.value] || 3,
-      due_date: dueEl.value || appState.evening_brief.tomorrow
+      due_date: dueEl.value || appState.evening_brief.tomorrow,
+      labels: ["zalo"]
     });
     titleEl.value = "";
     await refreshLiveTodoist();
@@ -782,7 +914,6 @@ document.getElementById("btn-refresh").addEventListener("click", async () => {
   showToast("✓ Đã đồng bộ Live với Todoist!");
 });
 
-// Auto-sync whenever user switches back to this browser/PWA tab!
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && currentPin && appState) {
     refreshLiveTodoist();
@@ -794,7 +925,7 @@ document.getElementById("btn-settings").addEventListener("click", () => {
   document.getElementById("cfg-gh-token").value = runtimeCfg.ghToken || "";
   document.getElementById("cfg-td-token").value = runtimeCfg.tdToken || "";
   document.getElementById("conn-status-text").textContent =
-    runtimeCfg.tdToken ? "🟢 Đã kết nối trực tiếp Todoist API v1 + GitHub Private" : "🟡 Chưa có khóa Todoist API";
+    runtimeCfg.tdToken ? "🟢 Đã kết nối trực tiếp Todoist API v1 + Google Sheet + GitHub Private" : "🟡 Chưa có khóa Todoist API";
   document.getElementById("settings-modal").classList.remove("hidden");
 });
 
