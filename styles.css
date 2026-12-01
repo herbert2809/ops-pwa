@@ -183,6 +183,14 @@ body {
   cursor: pointer;
 }
 
+.icon-btn.link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
 /* Guardrail Strip */
 .guardrail-strip {
   display: grid;
@@ -230,12 +238,16 @@ body {
 .tabs-bar {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+  gap: 5px;
   background: var(--surface);
   padding: 5px;
   border-radius: 13px;
   border: 1px solid var(--border);
   margin-bottom: 16px;
+}
+
+.tabs-bar.tabs-4 {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .tab-btn {
@@ -417,10 +429,17 @@ body {
   color: #bae6fd;
 }
 
-.chip.active-done {
-  background: rgba(16, 185, 129, 0.25);
-  border-color: var(--primary);
+.chip.active-done,
+.chip.chip-done {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.55);
   color: #6ee7b7;
+}
+
+.chip.chip-mute {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
 }
 
 /* Quick Add */
