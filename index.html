@@ -6,17 +6,17 @@
   <meta name="theme-color" content="#0f172a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Ops Hub · Live</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=5" />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <title>Ops Hub · Bộ Tổng Hợp 2 Chiều</title>
+  <link rel="manifest" href="./manifest.webmanifest?v=6" />
+  <link rel="stylesheet" href="./styles.css?v=6" />
 </head>
 <body>
   <!-- MÀN HÌNH KHÓA BẢO MẬT -->
   <section id="lock-screen" class="lock-screen">
     <div class="lock-card">
       <div class="brand-badge">⚡</div>
-      <h1>Ops Hub Live</h1>
-      <p class="subtitle">Đồng bộ trực tiếp hai chiều Todoist &amp; GitHub Bảo mật</p>
+      <h1>Ops Hub Live v6</h1>
+      <p class="subtitle">Bộ Tổng Hợp 2 Chiều: Todoist · Zalo · Google Sheet</p>
 
       <form id="unlock-form" autocomplete="off">
         <div style="position:relative">
@@ -41,17 +41,25 @@
     </div>
   </section>
 
-  <!-- GIAO DIỆN CHÍNH (100% LIVE SYNC KHI CHẠM) -->
+  <!-- GIAO DIỆN CHÍNH (100% LIVE 2-WAY SYNC) -->
   <div id="app-shell" class="app-shell hidden">
     <header class="topbar">
       <div>
         <div class="live-row">
-          <span id="live-indicator" class="live-badge"><span class="live-dot"></span> LIVE TODOIST</span>
+          <span id="live-indicator" class="live-badge"><span class="live-dot"></span> LIVE 2 CHIỀU</span>
           <span class="eyebrow" id="sync-timestamp">Đang kết nối...</span>
         </div>
-        <h2 class="app-title">Bảng điều khiển Hôm nay</h2>
+        <h2 class="app-title">Bộ Tổng Hợp Giáo Vụ</h2>
       </div>
       <div class="topbar-actions">
+        <a
+          id="btn-open-sheet"
+          href="https://docs.google.com/spreadsheets/d/1G9GnpkhBNmWUa71IzZ71YeOD3uARgjiTlfjp9kkDMus/edit"
+          target="_blank"
+          rel="noopener"
+          class="icon-btn link-btn"
+          title="Mở Google Sheet Tổng Hợp"
+        >📊</a>
         <button id="btn-refresh" class="icon-btn" title="Đồng bộ lại ngay">↻</button>
         <button id="btn-settings" class="icon-btn" title="Cài đặt">⚙</button>
       </div>
@@ -71,25 +79,26 @@
         <span class="metric-label">[?] Zalo</span>
         <strong class="metric-val" id="val-zalo">0</strong>
       </div>
-      <div class="metric-pill" id="pill-inbox">
-        <span class="metric-label">Inbox</span>
-        <strong class="metric-val" id="val-inbox">0</strong>
+      <div class="metric-pill" id="pill-feedback">
+        <span class="metric-label">Feedback Mở</span>
+        <strong class="metric-val" id="val-feedback">0</strong>
       </div>
     </section>
 
-    <!-- ĐIỀU HƯỚNG TAB -->
-    <nav class="tabs-bar">
-      <button class="tab-btn active" data-tab="tab-mit">🎯 3 MIT &amp; Dồn cục</button>
-      <button class="tab-btn" data-tab="tab-zalo">💬 [?] Zalo <span id="badge-zalo" class="tab-badge">0</span></button>
-      <button class="tab-btn" data-tab="tab-web">🏫 Sổ Web AVS <span id="badge-web" class="tab-badge">0</span></button>
+    <!-- ĐIỀU HƯỚNG 4 TAB -->
+    <nav class="tabs-bar tabs-4">
+      <button class="tab-btn active" data-tab="tab-mit">🎯 MIT</button>
+      <button class="tab-btn" data-tab="tab-zalo">💬 Zalo <span id="badge-zalo" class="tab-badge">0</span></button>
+      <button class="tab-btn" data-tab="tab-web">🏫 Web <span id="badge-web" class="tab-badge">0</span></button>
+      <button class="tab-btn" data-tab="tab-feedback">📋 Sheet <span id="badge-fb" class="tab-badge">0</span></button>
     </nav>
 
     <!-- TAB 1: LIVE MIT & DỌN VIỆC DỒN CỤC -->
     <main id="tab-mit" class="tab-panel active">
       <div class="smart-banner" id="pileup-banner">
         <div class="smart-banner-text">
-          <strong>⚡ Chạm là cập nhật Live sang Todoist</strong>
-          <p>Mọi nút bấm bên dưới đổi ngày &amp; độ ưu tiên trực tiếp trên Todoist theo thời gian thực (không cần chép lệnh). Giữ tối đa <strong>3 việc ★ MIT P1</strong>.</p>
+          <strong>⚡ Đồng bộ 2 chiều Todoist · Zalo · Sheet</strong>
+          <p>Bấm <strong>✓ Hoàn thành</strong> khi đã giải quyết xong (khóa 30 ngày chống tin dư âm), hoặc <strong>🚫 Bỏ qua · Chặn lặp</strong> nếu không cần làm / thuộc khu Thành–Quỳnh để chặn mở lại vĩnh viễn.</p>
         </div>
         <button id="btn-auto-spread" class="btn btn-accent btn-sm">⚡ Rải Live các việc chưa chọn MIT sang 3 ngày kế tiếp</button>
       </div>
@@ -110,7 +119,7 @@
 
       <div id="inbox-section" class="sub-block hidden">
         <div class="section-header">
-          <h3>📥 Dọn Inbox về 0</h3>
+          <h3>📥 Dọn Inbox (<span id="val-inbox">0</span>)</h3>
         </div>
         <div id="inbox-list" class="card-list"></div>
       </div>
@@ -152,8 +161,42 @@
       <div class="section-header">
         <h3>Chờ xác nhận đã cập nhật lên Web AVS</h3>
       </div>
-      <p class="helper-note">Chạm để đánh dấu Live các tiết Bonus / Cover / TKB mới bạn đã nhập xong trên hệ thống Web AVS.</p>
+      <p class="helper-note">Chạm để đánh dấu Live các tiết Bonus / Cover / TKB mới bạn đã nhập xong trên hệ thống Web AVS (đồng bộ sang cả Google Sheet).</p>
       <div id="web-ledger-list" class="card-list"></div>
+    </main>
+
+    <!-- TAB 4: TRACKER FEEDBACK GOOGLE SHEET & SỔ CHẶN MỞ LẠI -->
+    <main id="tab-feedback" class="tab-panel hidden">
+      <div class="smart-banner">
+        <div class="smart-banner-text">
+          <strong>📊 Google Sheet Tổng Hợp (5 Tab 2 Chiều)</strong>
+          <p>Gồm: <code>Feedback</code> · <code>Zalo_Todoist_2Chieu</code> · <code>Duyet_Zalo_WebAVS</code> · <code>Radar_25_Truong</code> · <code>Hướng dẫn</code>.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <a
+            id="btn-sheet-banner"
+            href="https://docs.google.com/spreadsheets/d/1G9GnpkhBNmWUa71IzZ71YeOD3uARgjiTlfjp9kkDMus/edit"
+            target="_blank"
+            rel="noopener"
+            class="btn btn-primary btn-sm"
+            style="text-decoration:none;display:inline-flex;align-items:center"
+          >📊 Mở Google Sheet</a>
+          <button id="btn-filter-hoa" class="btn btn-ghost btn-sm" data-hoa-only="1">Đang lọc: Khu Hòa</button>
+        </div>
+      </div>
+
+      <div class="section-header">
+        <h3>🏫 Feedback Trường đang mở</h3>
+        <span id="count-feedback" class="count-tag">0 mục</span>
+      </div>
+      <div id="feedback-list" class="card-list"></div>
+
+      <div class="section-header mt-lg">
+        <h3>🛡️ Sổ chặn mở lại task (30 ngày gần nhất)</h3>
+        <span id="count-tombstones" class="count-tag">0 mục</span>
+      </div>
+      <p class="helper-note">Các chủ đề dưới đây đang được khóa chống tạo lại khi nhóm Zalo có tin nhắn cảm ơn / bàn tiếp dư âm.</p>
+      <div id="tombstone-list" class="card-list"></div>
     </main>
   </div>
 
@@ -161,7 +204,7 @@
   <div id="settings-modal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Trạng thái Kết nối Live (v5)</h3>
+        <h3>Trạng thái Kết nối Live (v6)</h3>
         <button id="btn-close-settings" class="icon-btn">✕</button>
       </div>
       <p class="helper-note" id="conn-status-text">Đang kiểm tra...</p>
@@ -183,6 +226,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="./app.js?v=5"></script>
+  <script src="./app.js?v=6"></script>
 </body>
 </html>
